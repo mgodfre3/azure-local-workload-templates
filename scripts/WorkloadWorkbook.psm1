@@ -174,7 +174,7 @@ Coverage
         items = @(
             @{type=1;name='coverage-warning';content=@{json=@"
 # Azure Local workload fleet
-**Declared membership, not live stamp inventory.** Filter one or multiple stamp ARM identities, then narrow the workload-resource filter for resource drilldown. Resource IDs open the native Azure resource overview. All times are UTC.
+**Declared membership, not live stamp inventory.** Filter one or multiple stamp ARM identities, then narrow the workload-resource filter for resource drilldown. Resource IDs open the native Azure resource overview. Timestamps follow the native Workbook display settings.
 
 **Service health: Unavailable / deployment-only.** Heartbeat establishes agent ingestion, not SMB/HTTP/SQL/SSH availability. The launcher emits WorkloadFleet markers only during deployment acceptance; these are not recurring probes, uptime or an SLA. No recurring checks are installed by this Workbook.
 
