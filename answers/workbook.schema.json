@@ -1,0 +1,64 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Azure Local fleet Workbook answers (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "workbook", "stamps"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schemaVersion": { "const": 1 },
+    "workbook": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "displayName", "subscriptionId", "resourceGroup", "location"],
+      "properties": {
+        "id": { "$ref": "#/definitions/guid" },
+        "displayName": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$" },
+        "subscriptionId": { "$ref": "#/definitions/guid" },
+        "resourceGroup": { "type": "string", "pattern": "^(?!.*\\.$)[A-Za-z0-9_().-]{1,90}$" },
+        "location": { "type": "string", "pattern": "^[a-z][a-z0-9]+$" }
+      }
+    },
+    "heartbeatFreshnessMinutes": { "type": "integer", "minimum": 5, "maximum": 60, "default": 15 },
+    "stamps": {
+      "type": "array", "minItems": 1, "maxItems": 20,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["clusterResourceId", "label", "workspaceResourceIds"],
+        "oneOf": [
+          { "required": ["workloads"], "not": { "required": ["workloadAnswerFiles"] } },
+          { "required": ["workloadAnswerFiles"], "not": { "required": ["workloads"] } }
+        ],
+        "properties": {
+          "clusterResourceId": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.AzureStackHCI/clusters/[A-Za-z0-9_.-]+$" },
+          "label": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$" },
+          "workspaceResourceIds": {
+            "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true,
+            "items": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.OperationalInsights/workspaces/[A-Za-z0-9_.-]+$" }
+          },
+          "workloadAnswerFiles": {
+            "type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "workloads": {
+            "type": "array", "minItems": 1, "maxItems": 100,
+            "items": {
+              "type": "object", "additionalProperties": false, "required": ["resourceId", "profile"],
+              "properties": {
+                "resourceId": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.HybridCompute/machines/[A-Za-z0-9_.-]+$" },
+                "profile": { "enum": ["fileServer", "iisServer", "sqlServer", "windowsApp", "webServer", "linuxApp"] },
+                "workspaceResourceIds": {
+                  "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true,
+                  "description": "Optional expected destinations for this workload; must be a subset of the stamp's workspace list. Defaults to all of the stamp's workspaces.",
+                  "items": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.OperationalInsights/workspaces/[A-Za-z0-9_.-]+$" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "guid": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$" }
+  }
+}

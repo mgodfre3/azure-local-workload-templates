@@ -1,0 +1,18 @@
+__MEMBERSHIP__
+let Heartbeats =
+__HEARTBEAT_SOURCES__
+| where TimeGenerated {TimeRange}
+| where WorkspaceId in~ ({Workspaces})
+| where ResourceId in (Membership | project ResourceId)
+| summarize LastHeartbeat=max(TimeGenerated) by WorkspaceId, ResourceId;
+let Coverage = Membership
+| join kind=leftouter Heartbeats on WorkspaceId, ResourceId
+| extend Fresh=WorkspaceId in~ ({Workspaces}) and isnotnull(LastHeartbeat) and LastHeartbeat >= ago(__FRESHNESS__m) and LastHeartbeat <= now() + 2m
+| extend Telemetry=case(
+    WorkspaceId !in~ ({Workspaces}), "Unknown: destination not selected",
+    isnull(LastHeartbeat), "Unknown: no Heartbeat in selected range",
+    LastHeartbeat > now() + 2m, "Unknown: future Heartbeat timestamp",
+    Fresh, "Fresh Heartbeat (not service health)",
+    "Unknown: stale Heartbeat"),
+    ServiceHealth="Unavailable: deployment-only checks";
+__RESULT__

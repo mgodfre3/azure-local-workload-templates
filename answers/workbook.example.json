@@ -1,0 +1,44 @@
+{
+  "$schema": "./workbook.schema.json",
+  "schemaVersion": 1,
+  "workbook": {
+    "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "displayName": "EXAMPLE Azure Local workload fleet",
+    "subscriptionId": "00000000-0000-0000-0000-000000000000",
+    "resourceGroup": "example-observability",
+    "location": "eastus"
+  },
+  "heartbeatFreshnessMinutes": 15,
+  "stamps": [
+    {
+      "clusterResourceId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example-infra/providers/Microsoft.AzureStackHCI/clusters/stamp-a",
+      "label": "EXAMPLE stamp A",
+      "workspaceResourceIds": [
+        "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example-monitor/providers/Microsoft.OperationalInsights/workspaces/logs-a"
+      ],
+      "workloads": [
+        {
+          "resourceId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example-guests/providers/Microsoft.HybridCompute/machines/app-a",
+          "profile": "windowsApp"
+        },
+        {
+          "resourceId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example-guests/providers/Microsoft.HybridCompute/machines/web-a",
+          "profile": "webServer"
+        }
+      ]
+    },
+    {
+      "clusterResourceId": "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/example-infra/providers/Microsoft.AzureStackHCI/clusters/stamp-b",
+      "label": "EXAMPLE stamp B",
+      "workspaceResourceIds": [
+        "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/example-monitor/providers/Microsoft.OperationalInsights/workspaces/logs-b"
+      ],
+      "workloads": [
+        {
+          "resourceId": "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/example-guests/providers/Microsoft.HybridCompute/machines/app-a",
+          "profile": "linuxApp"
+        }
+      ]
+    }
+  ]
+}
