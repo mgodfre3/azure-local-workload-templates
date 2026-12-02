@@ -167,6 +167,22 @@ function Set-WorkbookTiles {
     $Item
 }
 
+function Set-WorkbookStatusPanel {
+    param([hashtable]$Item, [string]$Field='Status', [string]$Id='Title')
+    $rules = (New-WorkbookStatusFormat -Field $Field -Colors).formatOptions.thresholdsGrid
+    $Item.content.visualization = 'graph'
+    $Item.content.Remove('tileSettings')
+    $Item.content.graphSettings = @{
+        type=2; nodeIdField=$Id; graphOrientation=3; showOrientationToggles=$false
+        nodeSize=$null; staticNodeSize=140; hivesMargin=8
+        topContent=@{columnMatch='Title';formatter=1}
+        centerContent=@{columnMatch='Display';formatter=1}
+        bottomContent=New-WorkbookStatusFormat -Field $Field
+        colorSettings=@{nodeColorField=$Field;type=3;thresholdsGrid=$rules}
+    }
+    $Item
+}
+
 function New-WorkbookResourceQuery {
     param([string]$Name, [string]$Title, [string]$Query, [array]$Subscriptions)
     $item = New-WorkbookQuery $Name $Title $Query ''
@@ -201,37 +217,6 @@ function New-FleetWorkbook {
         Replace('__EXPECTED__', (ConvertTo-Json -InputObject $expected -Depth 10 -Compress))
     $rollup = Get-WorkbookRollup
     $rollupCounts = 'Total=count(), Failed=countif(Status == "Failed"), Good=countif(Status == "Good"), Warning=countif(Status == "Warning"), Unknown=countif(Status !in ("Good","Failed","Warning"))'
-    $parentResult = @"
-| extend Categories=iff(Kind == "Stamp", dynamic(["Stamps","Overall health"]), dynamic(["Workloads","Stamps","Overall health"]))
-| mv-expand Title=Categories limit 2000
-| extend RollupId=iff(Title == "Stamps", StampId, ResourceId)
-| summarize $rollupCounts by Title=tostring(Title), RollupId
-| extend Status=$rollup
-| summarize $rollupCounts by Title=tostring(Title)
-| extend Status=$rollup, Focus=case(Title == "Stamps", "Stamp", Title == "Workloads", "Workload", "*"),
-    Subtitle=strcat(Failed, " reported failures / ", Unknown, " unknown; click for details")
-| extend DisplayOrder=case(Title == "Workloads", 0, Title == "Stamps", 1, 2)
-| order by DisplayOrder asc
-"@
-    $parents = Set-WorkbookTiles (New-WorkbookResourceQuery 'health-tiles' 'Fleet status - reported failure or unverified health' ($controlPlane.Replace('__RESULT__', $parentResult)) $subscriptions) 'Focus' 'FocusKind'
-    $stampResult = @"
-| summarize $rollupCounts by StampId, Stamp
-| extend Status=$rollup, Title=Stamp, Subtitle=strcat(Failed, " reported failures / ", Unknown, " unknown members; click to drill down")
-"@
-    $stampTiles = Set-WorkbookTiles (New-WorkbookResourceQuery 'stamp-tiles' 'Stamp rollup - stamp plus its declared workloads' ($controlPlane.Replace('__RESULT__', $stampResult)) $subscriptions) 'StampId' 'FocusStamp'
-    $stampTiles.content.exportedParameters += @{fieldName='StampId';parameterName='VersionStamp';parameterType=2}
-    $controlDetail = @'
-| where '{FocusKind}' == '*' or Kind == '{FocusKind}'
-| where '{FocusStamp}' == '*' or StampId =~ '{FocusStamp}'
-| extend EvidenceResource=iff(Kind == "Workload", ResourceId, "*")
-| project Stamp, StampId, Kind, ResourceId, EvidenceResource, Profile, Status, Provisioning, Connectivity, ClusterConnectivity,
-    ServiceHealth, HealthReason, ReportedAt, LastSync, QueryAsOf, Source
-| order by Stamp asc, Kind asc, ResourceId asc
-'@
-    $statusDetail = New-WorkbookResourceQuery 'status-details' 'Selected members - provisioning, connectivity and service coverage are separate' ($controlPlane.Replace('__RESULT__', $controlDetail)) $subscriptions
-    $statusDetail.content.exportedParameters = @(@{fieldName='EvidenceResource';parameterName='FocusResource';parameterType=2;defaultValue='*'})
-    $statusDetail.content.gridSettings.formatters += @{columnMatch='EvidenceResource';formatter=5}
-    $statusDetail.content.gridSettings.formatters += New-WorkbookStatusFormat
     $capacity = (Get-Content (Join-Path $script:Root 'workbooks\queries\platform-version.kql') -Raw).
         Replace('__CONTROL_PLANE__', $controlPlane.Replace('__RESULT__', ''))
     $versionQuery = @{
@@ -351,6 +336,97 @@ HostSummary
             @{operator='Default';thresholdValue=$null;representation='unknown';text='Unknown / incomplete data'}
         )}
     }
+    $operational = (Get-Content (Join-Path $script:Root 'workbooks\queries\operational-state.kql') -Raw).
+        Replace('__HEARTBEAT__', $heartbeat.Replace('__RESULT__', '')).
+        Replace('__HOST_SNAPSHOTS__', ($hostSnapshots.Replace('__RESULT__', '') -replace '\bMembership\b', 'HostMembership')).
+        Replace('__ALL_IDS__', (($expected.ResourceId | ForEach-Object { ConvertTo-KqlString $_ }) -join ',')).
+        Replace('__EXPECTED__', (ConvertTo-Json -InputObject $expected -Depth 10 -Compress))
+    $operationalParents = @"
+let StampRollups = OperationalRows | summarize $rollupCounts by StampId | extend Status=$rollup, Kind="Stamp";
+let SummaryMembers = union
+    (OperationalRows | where Kind == "Workload" | extend Titles=dynamic(["Workloads","Operations"])),
+    (StampRollups | extend Titles=dynamic(["Stamps"])),
+    (OperationalRows | where Kind == "Stamp" | extend Titles=dynamic(["Operations"]));
+SummaryMembers
+| mv-expand Title=Titles to typeof(string)
+| summarize $rollupCounts by Title
+| extend Status=$rollup, Display=strcat(Good, " / ", Total), ShowDetails="yes",
+    Focus=iff(Title == "Workloads", "Workload", "*"),
+    Subtitle=strcat(Good, "/", Total, " operational; ", Failed, " reported failures; ", Unknown, " unknown")
+| extend DisplayOrder=case(Title == "Workloads", 0, Title == "Stamps", 1, 2)
+| order by DisplayOrder asc
+"@
+    $parents = Set-WorkbookStatusPanel (Set-WorkbookTiles (New-WorkbookQuery 'health-tiles' 'Operations - connected and reporting, not service health' ($operational.Replace('__RESULT__', $operationalParents)) $workspaces[0]) 'Focus' 'FocusKind')
+    $operationalStamps = @"
+OperationalRows
+| summarize $rollupCounts, SampleTime=min(SampleTime) by StampId, Stamp
+| extend Status=$rollup, Title=Stamp, Display=strcat(Good, " / ", Total), ShowDetails="yes", Focus="*",
+    Subtitle=strcat(Good, "/", Total, " operational members; ", Failed, " reported failures; ", Unknown, " unknown")
+"@
+    $stampTiles = Set-WorkbookStatusPanel (Set-WorkbookTiles (New-WorkbookQuery 'stamp-tiles' 'Stamp operations - stamp plus selected workloads' ($operational.Replace('__RESULT__', $operationalStamps)) $workspaces[0]) 'StampId' 'FocusStamp') -Id 'StampId'
+    $stampTiles.content.exportedParameters += @{fieldName='StampId';parameterName='VersionStamp';parameterType=2}
+    $stampTiles.content.exportedParameters += @(
+        @{fieldName='Focus';parameterName='FocusKind';parameterType=2},
+        @{fieldName='Focus';parameterName='FocusResource';parameterType=2}
+    )
+    $statusDetail = New-WorkbookQuery 'status-details' 'Members - operations and health coverage' ($operational.Replace('__RESULT__', @'
+OperationalRows
+| where '{FocusKind}' == '*' or Kind == '{FocusKind}'
+| extend EvidenceResource=iff(Kind == "Workload", ResourceId, "*")
+| project Stamp, StampId, Kind, ResourceId, EvidenceResource, Profile, Status, OperationalReason, ServiceHealth, HealthReason,
+    Provisioning, Connectivity, ClusterConnectivity, SampleTime, ReportedAt, LastSync, QueryAsOf, Source
+| order by Stamp asc, Kind asc, ResourceId asc
+'@)) $workspaces[0]
+    $statusDetail.content.exportedParameters = @(@{fieldName='EvidenceResource';parameterName='FocusResource';parameterType=2;defaultValue='*'})
+    $statusDetail.content.gridSettings.formatters += @(
+        @{columnMatch='EvidenceResource';formatter=5},
+        (New-WorkbookStatusFormat),
+        @{columnMatch='ServiceHealth';formatter=1},
+        @{columnMatch='HealthReason';formatter=1}
+    )
+    foreach ($item in @($parents, $stampTiles)) {
+        $item.content.exportedParameters += @{fieldName='ShowDetails';parameterName='ShowDetails';parameterType=2}
+    }
+    $stampTiles.customWidth='50'
+    $versionTiles = Set-WorkbookStatusPanel $versionTiles -Field 'UpdateReadiness' -Id 'SourceResourceId'
+    $versionTiles.content.graphSettings.topContent = @{columnMatch='PlatformVersion';formatter=1}
+    $versionTiles.content.graphSettings.centerContent = @{columnMatch='UpdateReadiness';formatter=1}
+    $versionTiles.content.graphSettings.bottomContent = @{columnMatch='HealthCheckDate';formatter=1}
+    $versionTiles.content.graphSettings.colorSettings.thresholdsGrid = @(
+        @{operator='==';thresholdValue='Failure';representation='red'},
+        @{operator='==';thresholdValue='Warning';representation='yellow'},
+        @{operator='Default';thresholdValue=$null;representation='gray'}
+    )
+    $versionTiles.content.graphSettings.leftContent = @{columnMatch='UpdateReadiness';formatter=18;formatOptions=@{thresholdsOptions='icons';thresholdsGrid=@(
+        @{operator='==';thresholdValue='Failure';representation='critical';text='Reported readiness failure (not outage)'},
+        @{operator='Default';thresholdValue=$null;representation='unknown';text='Readiness snapshot, not service health'}
+    )}}
+    $hostDials = foreach ($metric in @('CPU','Memory','Storage')) {
+        $percent = switch ($metric) {
+            CPU { 'HostCpuPercent' }
+            Memory { '100.0 * MemoryUsedGiB / MemoryTotalGiB' }
+            Storage { '100.0 * VolumeUsedTiB / VolumeTotalTiB' }
+        }
+        $complete = switch ($metric) { CPU {'CpuComplete'} Memory {'MemoryComplete'} Storage {'StorageComplete'} }
+        $sampleTime = if ($metric -eq 'Storage') { 'VolumeSnapshotTime' } else { 'NodeSnapshotTime' }
+        $coverage = if ($metric -eq 'Storage') { 'strcat(ReportedVolumes, " volumes")' } else { 'strcat(ExpectedNodes, "/", ExpectedNodes, " nodes")' }
+        $dialResult = @"
+HostSummary
+| where StampId =~ '{VersionStamp}'
+| where $complete
+| extend UsedPercent=$percent, SampleTime=$sampleTime, SampleCoverage=$coverage
+| where isfinite(UsedPercent) and UsedPercent between (0.0 .. 100.0)
+| mv-expand Segment=dynamic(["Used","Available"]) to typeof(string)
+| extend Percent=iff(Segment == "Used", UsedPercent, 100.0 - UsedPercent)
+| project Segment=strcat(Segment, ": ", round(Percent, 1), "% | ", format_datetime(SampleTime, "MM-dd HH:mm"), "Z | ", SampleCoverage), Percent
+"@
+        $dial = New-WorkbookQuery "host-dial-$($metric.ToLowerInvariant())" "$metric % - {VersionStamp:label}" ($hostSnapshots.Replace('__RESULT__', $dialResult)) $workspaces[0]
+        $dial.customWidth='33'
+        $dial.content.visualization='piechart'
+        $dial.content.chartSettings=@{xAxis='Segment';yAxis=@('Percent');showLegend=$true;showMetrics=$true}
+        $dial.content.noDataMessage='Unknown - no fresh complete selected-stamp sample. Open details for the missing node, destination or timestamp.'
+        $dial
+    }
     $hostNodesResult = @'
 NodeCoverage
 | project Stamp, StampId, ResourceId, NodeName, CpuPercent, LogicalProcessors,
@@ -389,14 +465,14 @@ Coverage
 | project Stamp, StampId, ResourceId, Profile, WorkspaceId, LastHeartbeat, Telemetry, ServiceHealth
 | order by Stamp asc, ResourceId asc, WorkspaceId asc
 '@
-    $stampChoices = @($members | Sort-Object { $_['StampId'] } -Unique | ForEach-Object { [ordered]@{ value=$_.StampId; label="$($_.Stamp) ($($_.StampId))"; selected=$true } })
-    $resourceChoices = @($members | Sort-Object { $_['ResourceId'] } -Unique | ForEach-Object { [ordered]@{ value=$_.ResourceId; label=$_.ResourceId; selected=$true; group=$_.Stamp } })
-    $workspaceChoices = @($workspaces | ForEach-Object { [ordered]@{ value=$_; label=$_; selected=$true } })
+    $stampChoices = @($members | Sort-Object { $_['StampId'] } -Unique | ForEach-Object { [ordered]@{ value=$_.StampId; label=$_.Stamp; selected=$true } })
+    $resourceChoices = @($members | Sort-Object { $_['ResourceId'] } -Unique | ForEach-Object { [ordered]@{ value=$_.ResourceId; label="$(($_.ResourceId -split '/')[-1]) [$($_.Profile)]"; selected=$true; group=$_.Stamp } })
+    $workspaceChoices = @($workspaces | ForEach-Object { [ordered]@{ value=$_; label="$(($_ -split '/')[-1]) [$(($_ -split '/')[4])]"; selected=$true } })
     $allChoice = @{value='*';label='All (clear tile drilldown)';selected=$true}
     $focusParameters = foreach ($spec in @(
-        @{name='FocusKind';label='Summary tile selection';choices=@(@{value='Stamp';label='Stamps'},@{value='Workload';label='Workloads'})},
-        @{name='FocusStamp';label='Stamp tile selection';choices=$stampChoices},
-        @{name='FocusResource';label='Resource row selection (clear when changing stamp)';choices=$resourceChoices}
+        @{name='FocusKind';label='Member type';choices=@(@{value='Stamp';label='Stamps'},@{value='Workload';label='Workloads'})},
+        @{name='FocusStamp';label='Stamp drilldown';choices=$stampChoices},
+        @{name='FocusResource';label='Resource evidence';choices=$resourceChoices}
     )) {
         @{id=$spec.name;name=$spec.name;label=$spec.label;type=2;isRequired=$true;isGlobal=$true
             value='*';jsonData=(ConvertTo-Json -InputObject (@($allChoice) + @($spec.choices | ForEach-Object { @{value=$_.value;label=$_.label} })) -Depth 10 -Compress)}
@@ -404,24 +480,27 @@ Coverage
     $parameters = @(
         @{ id='TimeRange'; name='TimeRange'; label='Evidence window'; type=4; isRequired=$true
             value=@{durationMs=86400000}; typeSettings=@{selectableValues=@(@{durationMs=3600000},@{durationMs=86400000},@{durationMs=604800000});allowCustom=$true} },
-        (New-WorkbookChoice Stamps 'Stamp ARM identities (multi-select)' $stampChoices),
-        (New-WorkbookChoice Workspaces 'Selected workspace destinations' $workspaceChoices),
-        (New-WorkbookChoice Resources 'Workload resources / drilldown' $resourceChoices)
+        (New-WorkbookChoice Stamps 'Stamps' $stampChoices),
+        (New-WorkbookChoice Workspaces 'Workspaces' $workspaceChoices),
+        (New-WorkbookChoice Resources 'Workloads' $resourceChoices)
     ) + @($focusParameters) + @(
-        @{id='VersionStamp';name='VersionStamp';label='Version / update readiness stamp (also set by stamp tiles)'
+        @{id='ShowDetails';name='ShowDetails';label='View';type=2;isRequired=$true;isGlobal=$true;value='no'
+            jsonData='[{"value":"no","label":"Instrument panel"},{"value":"yes","label":"Instrument panel + drilldown"}]'},
+        @{id='VersionStamp';name='VersionStamp';label='Stamp instruments'
             type=2;isRequired=$true;isGlobal=$true;value=$answer.stamps[0].clusterResourceId.ToLowerInvariant()
             jsonData=(ConvertTo-Json -InputObject @($answer.stamps | ForEach-Object {
                 @{value=$_.clusterResourceId.ToLowerInvariant();label=$_.label}
             }) -Depth 10 -Compress)}
     )
-    $telemetryTileResult = @"
+    $telemetryTileResult = @'
 Coverage
+| where '{FocusStamp}' == '*' or StampId =~ '{FocusStamp}'
 | summarize Destinations=count(), FreshDestinations=countif(Fresh) by StampId, Stamp, ResourceId
-| extend Status=iff(Destinations == FreshDestinations, "Good", "Unknown")
-| summarize $rollupCounts
-| extend Status=$rollup, Title="Telemetry coverage", Focus="*", Subtitle=strcat(Good, " / ", Total, " workloads fresh at every expected destination; ingestion only")
-"@
-    $telemetryTiles = Set-WorkbookTiles (New-WorkbookQuery 'telemetry-tiles' 'Agent ingestion - never service availability' ($heartbeat.Replace('__RESULT__', $telemetryTileResult)) $workspaces[0]) 'Focus' 'FocusKind'
+| summarize Total=count(), FreshAgents=countif(Destinations == FreshDestinations)
+| extend Status="Unknown", Display=strcat("0 / ", Total), Title="Service checks", Focus="*",
+    Subtitle=strcat(FreshAgents, "/", Total, " agents reporting; recurring service checks not configured")
+'@
+    $telemetryTiles = Set-WorkbookStatusPanel (Set-WorkbookTiles (New-WorkbookQuery 'telemetry-tiles' 'Service checks not configured; agent ingestion is separate' ($heartbeat.Replace('__RESULT__', $telemetryTileResult)) $workspaces[0]) 'Focus' 'FocusKind')
     $telemetryTiles.customWidth = '50'
     $versionTiles.customWidth = '50'
     $events = $events.Replace('| take 200', @'
@@ -435,21 +514,24 @@ Coverage
         fallbackResourceIds = @($workspaces[0])
         items = @(
             @{type=1;name='coverage-warning';content=@{json=@"
-## Azure Local fleet
-Fleet -> stamp -> workload. **Service health: Unknown / deployment-only.** No recurring checks. Ingestion green is not service green.
-
-Heartbeat freshness: **$freshness minutes** at every expected destination. Missing data stays Unknown; query errors remain errors. No collection is enabled by importing this Workbook.
+## Azure Local instruments
+**Operations** = connected + reporting within $freshness min. **Service checks: not configured** (deployment-only). Select a status panel for details.
 "@}},
-            @{type=9;name='fleet-filters';content=@{version='KqlParameterItem/1.0';style='above';parameters=$parameters}},
+            @{type=9;name='fleet-filters';content=@{version='KqlParameterItem/1.0';style='pills';parameters=$parameters}},
             $parents,
             $stampTiles,
-            $telemetryTiles,
             $versionTiles,
+            $telemetryTiles,
             @{type=1;name='dashboard-contract';content=@{json=@'
-**Legend:** Good (green) | Failed (red) | Warning (amber) | Unknown (gray). Failure wins; incomplete evidence prevents green. Control-plane success alone is not verified health.
+**Good / Failed / Warning / Unknown.** Operations are not service health. Readiness is an aged snapshot, not an outage.
 
-**Drilldown:** summary -> stamp -> workload row. Clear selection dropdowns to reset. ARG is eventually consistent; source times may be unavailable.
+### Stamp utilization - {VersionStamp:label}
 '@}},
+            $hostDials[0],
+            $hostDials[1],
+            $hostDials[2],
+            @{type=12;name='drilldown';conditionalVisibility=@{parameterName='ShowDetails';comparison='isEqualTo';value='yes'}
+                content=@{version='NotebookGroup/1.0';groupType='editable';loadType='lazy';title='Selected member evidence';items=@(
             $statusDetail,
             (New-WorkbookResourceQuery 'platform-version' 'Reported stamp hardware capacity (inventory, not utilization)' $capacity $subscriptions),
             @{type=1;name='platform-metrics-contract';content=@{json=@'
@@ -473,9 +555,10 @@ Opt-in guest Perf is **off by default** and adds ingestion/retention/query cost.
             (New-WorkbookQuery 'fleet-overview' 'Fleet -> stamp: declared workload telemetry coverage' ($heartbeat.Replace('__RESULT__', $summary)) $workspaces[0]),
             (New-WorkbookQuery 'resource-coverage' 'Stamp -> resource: exact workload / selected destination coverage' ($heartbeat.Replace('__RESULT__', $detail)) $workspaces[0]),
             (New-WorkbookQuery 'resource-events' 'Resource evidence: latest 200 OS warnings/errors and deployment markers (not service health)' $events $workspaces[0])
+            )}}
         )
     }
-    foreach ($item in $book.items) {
+    foreach ($item in @($book.items) + @($book.items[-1].content.items)) {
         $item.styleSettings = @{ margin='4px 0'; padding='4px'; showBorder=$false }
         if ($item.type -eq 1) { $item.styleSettings.margin='12px 0 4px' }
     }

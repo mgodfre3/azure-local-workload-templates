@@ -1,0 +1,48 @@
+__HEARTBEAT__
+__HOST_SNAPSHOTS__
+let ControlState = arg("").Resources
+    | where id in~ (__ALL_IDS__)
+    | project ResourceId=tolower(id), ObservedId=id, Provisioning=tostring(properties.provisioningState),
+        Connectivity=tostring(properties.status), ClusterConnectivity=tostring(properties.connectivityStatus),
+        ReportedAt=todatetime(properties.reportedProperties.lastUpdated), LastSync=todatetime(properties.lastSyncTimestamp);
+let ExpectedMembers = print Expected=dynamic(__EXPECTED__)
+| mv-expand Expected limit 2000
+| project StampId=tostring(Expected.StampId), Stamp=tostring(Expected.Stamp), ResourceId=tostring(Expected.ResourceId), Profile=tostring(Expected.Profile), Kind=tostring(Expected.Kind)
+| where StampId in~ ({Stamps})
+| where '{FocusStamp}' == '*' or StampId =~ '{FocusStamp}'
+| where Kind == "Stamp" or ResourceId in~ ({Resources});
+let WorkloadSignals = Coverage
+| summarize Destinations=count(), FreshDestinations=countif(Fresh), LastHeartbeat=min(LastHeartbeat) by ResourceId;
+let WorkloadState = ExpectedMembers
+| where Kind == "Workload"
+| join kind=leftouter hint.remote=left ControlState on ResourceId
+| join kind=leftouter WorkloadSignals on ResourceId
+| extend ReportedFailure=Provisioning in~ ("Failed", "Canceled") or Connectivity in~ ("Disconnected", "Error")
+| extend Status=case(ReportedFailure, "Failed",
+        isnotempty(ObservedId) and Provisioning =~ "Succeeded" and Connectivity =~ "Connected"
+            and Destinations > 0 and FreshDestinations == Destinations, "Good", "Unknown"),
+    ServiceHealth="Not checked",
+    HealthReason="No recurring application check configured",
+    SampleTime=LastHeartbeat
+| extend OperationalReason=case(ReportedFailure, "Reported control-plane failure",
+        isempty(ObservedId), "Resource absent, unreadable or not indexed",
+        Status == "Good", "Arc connected + fresh ingestion at every expected destination",
+        "Unverified connectivity, provisioning or ingestion");
+let StampState = ExpectedMembers
+| where Kind == "Stamp"
+| join kind=leftouter hint.remote=left ControlState on ResourceId
+| join kind=leftouter HostSummary on StampId
+| extend ReportedFailure=Provisioning in~ ("Failed", "Canceled") or ClusterConnectivity =~ "Disconnected"
+| extend Status=case(ReportedFailure, "Failed",
+        isnotempty(ObservedId) and Provisioning =~ "Succeeded" and ClusterConnectivity =~ "Connected"
+            and CpuComplete and MemoryComplete, "Good", "Unknown"),
+    ServiceHealth="Not applicable",
+    HealthReason="Infrastructure fault clearance not assessed",
+    SampleTime=NodeSnapshotTime
+| extend OperationalReason=case(ReportedFailure, "Reported stamp control-plane failure",
+        isempty(ObservedId), "Stamp absent, unreadable or not indexed",
+        Status == "Good", strcat(ExpectedNodes, "/", ExpectedNodes, " expected nodes reporting; cluster connected"),
+        "Incomplete fresh expected-node signals or unverified control plane");
+let OperationalRows = union WorkloadState, StampState
+| extend QueryAsOf=now(), Source="Indexed ARG control plane + fresh exact-member Logs; not service health";
+__RESULT__

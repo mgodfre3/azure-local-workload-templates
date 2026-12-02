@@ -14,7 +14,13 @@ Describe 'Offline native fleet Workbook' {
                 $path
             }
             function Get-Panel($Book, $Name) {
-                @($Book.items | Where-Object name -eq $Name)[0]
+                @(Get-WorkbookItems $Book | Where-Object name -eq $Name)[0]
+            }
+            function Get-WorkbookItems($Book) {
+                foreach ($item in $Book.items) {
+                    $item
+                    if ($item.type -eq 12) { Get-WorkbookItems $item.content }
+                }
             }
             function Add-WorkbookHosts($Answer) {
                 foreach ($stamp in $Answer.stamps) {
@@ -36,8 +42,8 @@ Describe 'Offline native fleet Workbook' {
                 ($member.WorkspaceId -split '/')[2] | Should -Be ($member.StampId -split '/')[2]
             }
             $book = New-FleetWorkbook $config
-            $book.items.Count | Should -Be 18
-            $queries = @($book.items | Where-Object { $_.type -eq 3 -and $_.content.queryType -eq 0 -and $_.name -notlike 'host-*' })
+            $book.items.Count | Should -Be 11
+            $queries = @(Get-WorkbookItems $book | Where-Object { $_.type -eq 3 -and $_.content.queryType -eq 0 -and $_.name -notlike 'host-*' })
             foreach ($query in $queries) {
                 $query.content.query | Should -Not -Match '__[A-Z_]+__'
                 $query.content.query | Should -Match 'join kind=(leftouter|inner).*WorkspaceId, ResourceId'
@@ -135,7 +141,7 @@ Describe 'Offline native fleet Workbook' {
 
         It 'preserves expected control-plane members and never substitutes successful provisioning for service health' {
             $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
-            foreach ($name in @('health-tiles','stamp-tiles','status-details','platform-version')) {
+            foreach ($name in @('platform-version')) {
                 $query = (Get-Panel $book $name).content.query
                 $query | Should -Not -Match '__[A-Z_]+__'
                 $query | Should -Match 'summarize Anchor=count\(\)'
@@ -146,13 +152,22 @@ Describe 'Offline native fleet Workbook' {
                 $query | Should -Not -Match 'datatable|workspace\(|ServiceHealth="Good"'
             }
             $query = (Get-Panel $book 'health-tiles').content.query
-            $expected = [regex]::Match($query, '(?m)^\| project Expected=dynamic\((.+)\)$').Groups[1].Value | ConvertFrom-Json
+            $expected = [regex]::Match($query, 'let ExpectedMembers = print Expected=dynamic\((.+)\)').Groups[1].Value | ConvertFrom-Json
             $expected.Count | Should -Be 5
             @($expected | Where-Object Kind -eq 'Stamp').Count | Should -Be 2
             @($expected | Where-Object Kind -eq 'Workload').Count | Should -Be 3
-            $query | Should -Match 'dynamic\(\["Workloads","Stamps","Overall health"\]\)'
-            $query | Should -Match 'RollupId=iff\(Title == "Stamps", StampId, ResourceId\)'
-            (Get-Panel $book 'telemetry-tiles').content.query | Should -Match 'Destinations == FreshDestinations'
+            $query | Should -Match 'dynamic\(\["Workloads","Operations"\]\)'
+            $query | Should -Match 'StampRollups = OperationalRows'
+            $query | Should -Match 'arg\(""\)\.Resources'
+            $query | Should -Match 'Provisioning =~ "Succeeded" and Connectivity =~ "Connected"'
+            $query | Should -Match 'Destinations > 0 and FreshDestinations == Destinations'
+            $query | Should -Match 'and CpuComplete and MemoryComplete'
+            @([regex]::Matches($query, 'join kind=leftouter hint.remote=left ControlState')).Count | Should -Be 2
+            $query | Should -Not -Match 'ServiceHealth="Good"|"Healthy"|uptime'
+            $coverage = (Get-Panel $book 'telemetry-tiles').content.query
+            $coverage | Should -Match 'Destinations == FreshDestinations'
+            $coverage | Should -Match 'Status="Unknown", Display=strcat\("0 / ", Total\)'
+            $coverage | Should -Not -Match 'Status=.*"Good"'
         }
 
         It 'evaluates the emitted rollup precedence for failed, missing, warning, all-good and empty populations' {
@@ -189,7 +204,7 @@ Describe 'Offline native fleet Workbook' {
                 $query | Should -Match "StampId =~ '\{FocusStamp\}'"
                 $query | Should -Match "ResourceId =~ '\{FocusResource\}'"
             }
-            $options = (Get-Panel $book 'health-tiles').content.tileSettings.rightContent.formatOptions.thresholdsGrid
+            $options = (Get-Panel $book 'health-tiles').content.graphSettings.bottomContent.formatOptions.thresholdsGrid
             @($options | Where-Object thresholdValue -eq 'Failed')[0].representation | Should -Be critical
             @($options | Where-Object operator -eq 'Default')[0].representation | Should -Be unknown
         }
@@ -199,16 +214,59 @@ Describe 'Offline native fleet Workbook' {
             foreach ($name in @('health-tiles','stamp-tiles','telemetry-tiles')) {
                 $item = Get-Panel $book $name
                 $item.styleSettings.padding | Should -Be '4px'
-                $settings = $item.content.tileSettings
-                $settings.rightContent.formatOptions.thresholdsOptions | Should -Be icons
-                $settings.secondaryContent.formatOptions.thresholdsOptions | Should -Be colors
-                $rules = $settings.secondaryContent.formatOptions.thresholdsGrid
+                $item.content.visualization | Should -Be graph
+                $settings = $item.content.graphSettings
+                $settings.type | Should -Be 2
+                $settings.bottomContent.formatOptions.thresholdsOptions | Should -Be icons
+                $settings.colorSettings.type | Should -Be 3
+                $rules = $settings.colorSettings.thresholdsGrid
                 ($rules.representation -join ',') | Should -Be 'green,red,yellow,gray'
                 ($rules.text -join ',') | Should -Be 'Good,Failed,Warning,Unknown'
             }
             (Get-Panel $book 'version-tiles').customWidth | Should -Be '50'
             (Get-Panel $book 'host-overview').content.tileSettings.leftContent.columnMatch | Should -Be Value
             ($book | ConvertTo-Json -Depth 50) | Should -Not -Match '<style|font-family|background-color'
+        }
+
+        It 'keeps verbose evidence selection-driven and renders explicit health fields for both resource kinds' {
+            $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
+            $group = Get-Panel $book 'drilldown'
+            $group.type | Should -Be 12
+            $group.conditionalVisibility.parameterName | Should -Be ShowDetails
+            $group.conditionalVisibility.value | Should -Be yes
+            foreach ($name in @('health-tiles','stamp-tiles')) {
+                (Get-Panel $book $name).content.exportedParameters.parameterName | Should -Contain ShowDetails
+            }
+            $query = (Get-Panel $book 'status-details').content.query
+            $query | Should -Match 'project Stamp, StampId, Kind, ResourceId'
+            $query | Should -Match 'ServiceHealth="Not checked"'
+            $query | Should -Match 'ServiceHealth="Not applicable"'
+            $query | Should -Match 'HealthReason="No recurring application check configured"'
+            $query | Should -Match 'HealthReason="Infrastructure fault clearance not assessed"'
+            $formats = (Get-Panel $book 'status-details').content.gridSettings.formatters
+            @($formats | Where-Object columnMatch -eq ServiceHealth)[0].formatter | Should -Be 1
+            @($formats | Where-Object columnMatch -eq HealthReason)[0].formatter | Should -Be 1
+        }
+
+        It 'uses native circular used-versus-available charts with no false zero or multi-stamp percent summation' {
+            $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
+            foreach ($metric in @('cpu','memory','storage')) {
+                $panel = Get-Panel $book "host-dial-$metric"
+                $panel.content.visualization | Should -Be piechart
+                $panel.customWidth | Should -Be '33'
+                $panel.content.query | Should -Match "StampId =~ '\{VersionStamp\}'"
+                $panel.content.query | Should -Match 'where (Cpu|Memory|Storage)Complete'
+                $panel.content.query | Should -Match '100.0 - UsedPercent'
+                $panel.content.query | Should -Match 'format_datetime\(SampleTime'
+                $panel.content.query | Should -Match 'SampleCoverage'
+                $panel.content.query | Should -Not -Match 'coalesce|fill|summarize.*Percent|gauge'
+                $panel.content.noDataMessage | Should -Match '^Unknown'
+            }
+            $settings = (Get-Panel $book 'version-tiles').content.graphSettings
+            $settings.colorSettings.nodeColorField | Should -Be UpdateReadiness
+            @($settings.colorSettings.thresholdsGrid | Where-Object thresholdValue -eq Failure)[0].representation | Should -Be red
+            $settings.bottomContent.columnMatch | Should -Be HealthCheckDate
+            ($settings.colorSettings | ConvertTo-Json -Depth 8) | Should -Not -Match 'green'
         }
 
         It 'keeps guest Perf separate with expected counter destinations, source time and absent/stale/future coverage' {
@@ -248,7 +306,7 @@ Describe 'Offline native fleet Workbook' {
             $request.transformers[0].settings.columns.path | Should -Contain '$.properties.currentVersion'
             $request.transformers[0].settings.columns.path | Should -Contain '$.properties.healthCheckDate'
             $request.transformers[0].settings.columns.path | Should -Contain '$.properties.lastChecked'
-            ($version.content.tileSettings | ConvertTo-Json -Depth 10) | Should -Not -Match 'success|green'
+            ($version.content.graphSettings.colorSettings | ConvertTo-Json -Depth 10) | Should -Not -Match 'success|green'
             @($book.items[1].content.parameters | Where-Object name -eq 'VersionStamp')[0].value |
                 Should -Be (New-WorkbookAnswer).stamps[0].clusterResourceId.ToLowerInvariant()
             (Get-Panel $book 'stamp-tiles').content.exportedParameters.parameterName | Should -Contain VersionStamp
