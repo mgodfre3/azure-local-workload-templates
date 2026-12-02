@@ -103,6 +103,19 @@ function New-WorkbookQuery {
     }
 }
 
+function New-WorkbookStatusFormat {
+    param([string]$Field = 'Status', [switch]$Colors)
+    @{
+        columnMatch=$Field; formatter=18
+        formatOptions=@{ thresholdsOptions=$(if ($Colors) { 'colors' } else { 'icons' }); thresholdsGrid=@(
+            @{operator='==';thresholdValue='Good';representation=$(if ($Colors) {'green'} else {'success'});text='Good'},
+            @{operator='==';thresholdValue='Failed';representation=$(if ($Colors) {'red'} else {'critical'});text='Failed'},
+            @{operator='==';thresholdValue='Warning';representation=$(if ($Colors) {'yellow'} else {'warning'});text='Warning'},
+            @{operator='Default';thresholdValue=$null;representation=$(if ($Colors) {'gray'} else {'unknown'});text='Unknown'}
+        )}
+    }
+}
+
 function Set-WorkbookTiles {
     param([hashtable]$Item, [string]$Field, [string]$Parameter)
     $Item.content.visualization = 'tiles'
@@ -110,16 +123,8 @@ function Set-WorkbookTiles {
         titleContent = @{ columnMatch='Title'; formatter=1 }
         subtitleContent = @{ columnMatch='Subtitle'; formatter=1 }
         leftContent = @{ columnMatch='Total'; formatter=12 }
-        rightContent = @{
-            columnMatch='Status'; formatter=18
-            formatOptions=@{ thresholdsOptions='icons'; thresholdsGrid=@(
-                @{operator='==';thresholdValue='Good';representation='success';text='Good'},
-                @{operator='==';thresholdValue='Failed';representation='critical';text='Failed'},
-                @{operator='==';thresholdValue='Warning';representation='warning';text='Warning'},
-                @{operator='Default';thresholdValue=$null;representation='unknown';text='Unknown'}
-            )}
-        }
-        secondaryContent = @{ columnMatch='Status'; formatter=1 }
+        rightContent = New-WorkbookStatusFormat
+        secondaryContent = New-WorkbookStatusFormat -Colors
         showBorder=$true; size='auto'
     }
     $Item.content.exportedParameters = @(@{fieldName=$Field;parameterName=$Parameter;parameterType=2;defaultValue='*'})
@@ -207,6 +212,7 @@ function New-FleetWorkbook {
     $statusDetail = New-WorkbookResourceQuery 'status-details' 'Selected members - provisioning, connectivity and service coverage are separate' ($controlPlane.Replace('__RESULT__', $controlDetail)) $subscriptions
     $statusDetail.content.exportedParameters = @(@{fieldName='EvidenceResource';parameterName='FocusResource';parameterType=2;defaultValue='*'})
     $statusDetail.content.gridSettings.formatters += @{columnMatch='EvidenceResource';formatter=5}
+    $statusDetail.content.gridSettings.formatters += New-WorkbookStatusFormat
     $versions = (Get-Content (Join-Path $script:Root 'workbooks\queries\platform-version.kql') -Raw).
         Replace('__CONTROL_PLANE__', $controlPlane.Replace('__RESULT__', '')).
         Replace('__SUMMARY_IDS__', (($answer.stamps | ForEach-Object { ConvertTo-KqlString ($_.clusterResourceId.ToLowerInvariant() + '/updatesummaries/default') }) -join ','))
@@ -257,6 +263,18 @@ function New-FleetWorkbook {
     $events = (Get-Content (Join-Path $script:Root 'workbooks\queries\events.kql') -Raw).
         Replace('__MEMBERSHIP__', $membership).
         Replace('__LOG_SOURCES__', ('union ' + ($logSources -join ",`n")))
+    $perfSources = foreach ($workspace in $workspaces) {
+        $literal = ConvertTo-KqlString $workspace
+        @'
+(union isfuzzy=true workspace(__WORKSPACE__).Perf,
+    (datatable(TimeGenerated:datetime, _ResourceId:string, ObjectName:string, CounterName:string, InstanceName:string, CounterValue:real)[])
+| project WorkspaceId=__WORKSPACE__, ResourceId=tolower(_ResourceId), TimeGenerated, ObjectName, CounterName, InstanceName, CounterValue)
+'@.Replace('__WORKSPACE__', $literal)
+    }
+    $performance = (Get-Content (Join-Path $script:Root 'workbooks\queries\guest-performance.kql') -Raw).
+        Replace('__MEMBERSHIP__', $membership).
+        Replace('__PERF_SOURCES__', ('union ' + ($perfSources -join ",`n"))).
+        Replace('__FRESHNESS__', [string]$freshness)
     $summary = @'
 Coverage
 | summarize Destinations=count(), FreshDestinations=countif(Fresh) by StampId, Stamp, ResourceId
@@ -305,21 +323,23 @@ Coverage
 | extend Status=$rollup, Title="Telemetry coverage", Focus="*", Subtitle=strcat(Good, " / ", Total, " workloads fresh at every expected destination; ingestion only")
 "@
     $telemetryTiles = Set-WorkbookTiles (New-WorkbookQuery 'telemetry-tiles' 'Agent ingestion - never service availability' ($heartbeat.Replace('__RESULT__', $telemetryTileResult)) $workspaces[0]) 'Focus' 'FocusKind'
+    $telemetryTiles.customWidth = '50'
+    $versionTiles.customWidth = '50'
     $events = $events.Replace('| take 200', @'
 | where '{FocusStamp}' == '*' or StampId =~ '{FocusStamp}'
 | where '{FocusResource}' == '*' or ResourceId =~ '{FocusResource}'
 | take 200
 '@)
-    @{
+    $book = @{
         version = 'Notebook/1.0'; isLocked = $false
         '$schema' = 'https://github.com/microsoft/Application-Insights-Workbooks/blob/master/schema/workbook.json'
         fallbackResourceIds = @($workspaces[0])
         items = @(
             @{type=1;name='coverage-warning';content=@{json=@"
-# Azure Local fleet dashboard
-**Declared fleet -> stamp -> workload.** Click tiles/rows to drill down; clear selections below to return. Native resource links open Azure details.
+## Azure Local fleet
+Fleet -> stamp -> workload. **Service health: Unknown / deployment-only.** No recurring checks. Ingestion green is not service green.
 
-**Service health is Unknown / deployment-only:** no recurring checks are configured. Green ingestion is not green service health. Heartbeat must be within **$freshness minutes of now** at every expected destination. Missing/stale/future/deselected evidence is Unknown. Query errors remain errors. No new collection, permissions or schedulers are installed.
+Heartbeat freshness: **$freshness minutes** at every expected destination. Missing data stays Unknown; query errors remain errors. No collection is enabled by importing this Workbook.
 "@}},
             @{type=9;name='fleet-filters';content=@{version='KqlParameterItem/1.0';style='above';parameters=$parameters}},
             $parents,
@@ -327,28 +347,41 @@ Coverage
             $telemetryTiles,
             $versionTiles,
             @{type=1;name='dashboard-contract';content=@{json=@'
-**Tile legend:** green = all expected members verified good for that dimension; red = at least one reported failure; gray = missing/unverified/incomplete (dominates amber warning); amber = warning with otherwise complete evidence. No expected members is Unknown, not green. Control-plane tiles cannot become green from provisioning/Arc connectivity alone. Recurring service/stamp health checks are not configured, so current health remains Unknown unless a control-plane failure is reported. ARG results are eventually consistent; query-as-of is not a measurement timestamp. Logs/ARG/metric authorization errors are errors, never zero failures.
+**Legend:** Good (green) | Failed (red) | Warning (amber) | Unknown (gray). Failure wins; incomplete evidence prevents green. Control-plane success alone is not verified health.
 
-Click a summary tile to select member type, a stamp tile to select its members, and a resource row for evidence below. Clear the visible drilldown dropdowns to return to the fleet. Top filters define the selected population, not whole-fleet certification. Platform metric scope is independently labeled and defaults to all configured stamps; select the same stamp there for performance drilldown.
+**Drilldown:** summary -> stamp -> workload row. Clear selection dropdowns to reset. ARG is eventually consistent; source times may be unavailable.
 '@}},
             $statusDetail,
             (New-WorkbookResourceQuery 'platform-version' 'Azure Local solution version and reported hardware capacity (source timestamps below)' $versions $subscriptions),
             @{type=1;name='platform-metrics-contract';content=@{json=@'
-## Stamp CPU / memory / storage
-Native Azure Monitor **cluster** metrics, not workload guest counters. Prerequisite: the existing AzureEdgeTelemetryAndDiagnostics extension and read access to cluster metrics. This Workbook installs/enables nothing. No data, missing nodes/volumes, errors or stale samples mean **Unknown / unavailable**, not zero utilization or healthy. Charts show timestamped series over the selected time window, not a current-health verdict; inspect the latest sample. No utilization thresholds are invented. The column labels name the requested aggregation; portal rendering and metric availability must be checked in the target tenant.
+### Stamp performance
+**Host/stamp, not guest Perf.** Requires existing AzureEdgeTelemetryAndDiagnostics and cluster metrics read access. Use the independent **Platform metric stamp scope** picker. Missing/stale series are unavailable, never zero or healthy.
 
-Series remain split by cluster ARM resource and node (storage also LUN); values are **not summed across nodes, times or replicated volumes**. CPU uses maximum percent per time bucket; memory/storage use average bytes per time bucket. No fleet/storage grand total is asserted without verified topology/completeness. Solution version comes only from `updateSummaries/default.properties.currentVersion`; unavailable/not indexed version stays Unknown, never guest OS/agent/cluster OS build. Reported hardware inventory may be old; use its source time/age. Metric scope is separate from Logs workspace filters.
+CPU = maximum % per bucket; memory/storage = average bytes. Split by resource/node (storage also LUN); no replicated-volume grand total. Inspect sample time. Version above is solution-bundle version, not guest OS/agent version.
 '@}},
             (New-WorkbookPlatformMetric 'stamp-cpu' 'Stamp node CPU - maximum % (host + guest demand)' 'Saturation-Hyper-V Hypervisor Logical Processor\% Total Run Time' @('ClusterName','ClusterNodeName') 4),
             (New-WorkbookPlatformMetric 'stamp-memory' 'Stamp node memory used - average bytes' 'Availability-Clusternode Memory Used' @('ClusterName','ClusterNodeName') 3),
             (New-WorkbookPlatformMetric 'stamp-memory-available' 'Stamp node memory available - average bytes' 'Availability-Memory\Available Bytes' @('ClusterName','ClusterNodeName') 3),
             (New-WorkbookPlatformMetric 'stamp-storage-total' 'Stamp volume capacity - average bytes by node / LUN' 'Availability-volume size total' @('ClusterName','LUN','ClusterNodeName') 3),
             (New-WorkbookPlatformMetric 'stamp-storage-available' 'Stamp volume available - average bytes by node / LUN' 'Saturation-volume size available' @('ClusterName','LUN','ClusterNodeName') 3),
+            @{type=1;name='guest-collection-contract';content=@{json=@'
+### Workload guests
+**Existing collection:** AMA Heartbeat + Windows System/Application levels 1-3 or selected Linux Warning+ syslog. A quiet warning log is not agent failure. **Guest performance:** optional `Perf` CPU, available-memory and disk-free samples below; missing samples do not prove collection is disabled. VM power/provisioning and Arc connectivity come from ARM/ARG, not Event logs.
+
+Opt-in guest Perf is **off by default** and adds ingestion/retention/query cost. Inspect inherited DCRs/VM Insights before enabling; no DCR, agent, access, host Insights or recurring service probe is changed by this Workbook. Authorization errors must be resolved separately from absent collection.
+'@}},
+            (New-WorkbookQuery 'guest-performance' 'Guest CPU / memory / disk - observed Perf samples, not stamp or service health' $performance $workspaces[0]),
             (New-WorkbookQuery 'fleet-overview' 'Fleet -> stamp: declared workload telemetry coverage' ($heartbeat.Replace('__RESULT__', $summary)) $workspaces[0]),
             (New-WorkbookQuery 'resource-coverage' 'Stamp -> resource: exact workload / selected destination coverage' ($heartbeat.Replace('__RESULT__', $detail)) $workspaces[0]),
             (New-WorkbookQuery 'resource-events' 'Resource evidence: latest 200 OS warnings/errors and deployment markers (not service health)' $events $workspaces[0])
         )
     }
+    foreach ($item in $book.items) {
+        $item.styleSettings = @{ margin='4px 0'; padding='4px'; showBorder=$false }
+        if ($item.type -eq 1) { $item.styleSettings.margin='12px 0 4px' }
+        if ($item.name -like 'stamp-storage-*') { $item.customWidth='50' }
+    }
+    $book
 }
 
 function Export-WorkloadWorkbook {
@@ -375,7 +408,7 @@ function Export-WorkloadWorkbook {
         workloadResourceIds = @($configuration.members.ResourceId | Sort-Object -Unique)
         workspaceResourceIds = $configuration.workspaces
         creates = @('One shared Microsoft.Insights/workbooks resource only')
-        coverage = 'Native status tiles + exact ARG membership/control-plane status + solution version + cluster platform Metrics + Heartbeat/Event/Syslog; recurring health unavailable'
+        coverage = 'Native status tiles + exact ARG membership/control-plane status + solution version + cluster platform Metrics + Heartbeat/Event/Syslog + optional observed guest Perf; recurring health unavailable'
         costs = 'No new agents, tables, ingestion, alerts or schedulers; existing Logs query/data-scan charges and retention costs may apply'
         permissions = 'Deployment: scoped deployments/write and workbooks/write; viewers: workbooks/read, resource/ARG read for every declared stamp/machine/update summary, cluster metrics/read, query/read for every configured workspace. No grants are made.'
     }

@@ -162,6 +162,35 @@ function Get-WorkloadSummary {
     $summary
 }
 
+function Get-GuestPerformanceSettings {
+    param([hashtable]$Answers)
+    $settings = if ($Answers['monitoring']) { $Answers.monitoring['guestPerformance'] } else { $null }
+    @{
+        enabled = $null -ne $settings -and $settings.enabled -eq $true
+        sampleSeconds = if ($settings -and $settings.ContainsKey('samplingFrequencyInSeconds')) { $settings.samplingFrequencyInSeconds } else { 60 }
+    }
+}
+
+function Assert-NoInheritedPerformanceCollection {
+    param([string]$MachineId, [string]$OwnedCollectionId)
+    # Read every route, not only the selected destination. A denied read fails preflight.
+    $associations = @(Get-ArmCollection "$MachineId/providers/Microsoft.Insights/dataCollectionRuleAssociations?api-version=2023-03-11")
+    foreach ($association in $associations) {
+        $id = $association.properties['dataCollectionRuleId']
+        if (!$id -or $id -ieq $OwnedCollectionId) { continue }
+        $rule = Get-ArmResource $id '2023-03-11'
+        $sources = $rule.properties['dataSources']
+        if (!$sources) { throw 'Cannot inspect inherited DCR data sources; guest performance opt-in requires a complete collection review.' }
+        $flows = @($rule.properties['dataFlows'] | Where-Object { $_ })
+        $streams = @($flows | ForEach-Object { $_['streams']; $_['outputStream'] } | Where-Object { $_ })
+        if (@($sources['performanceCounters'] | Where-Object { $_ }).Count -or
+            @($streams | Where-Object { $_ -in @('Microsoft-Perf','Microsoft-InsightsMetrics') }).Count -or
+            @($sources['extensions'] | Where-Object { $_ -and $_['extensionName'] -eq 'VMSinsights' }).Count) {
+            throw 'Inherited performance/VM Insights collection already exists. Review and reuse it instead of enabling duplicate guest performance ingestion; no route was changed.'
+        }
+    }
+}
+
 function Assert-PreparedImageSource {
     param([hashtable]$Image)
     if ($Image.name -match 'windows' -or $Image.sha256 -match '^0{64}$') {
@@ -703,6 +732,9 @@ function Invoke-WorkloadPreflight {
         if ($association -and $association.properties['dataCollectionRuleId'] -ine $collectionId) {
             throw 'Existing workload-logs monitoring association targets a different DCR. Refusing to replace an independently managed collection route.'
         }
+        if ((Get-GuestPerformanceSettings $Answers).enabled -and $existingMachine) {
+            Assert-NoInheritedPerformanceCollection $existingMachine.id $collectionId
+        }
         foreach ($diskDefinition in @(Get-WorkloadDisks $workload)) {
             $disk = Get-ArmResource "$rgId/providers/Microsoft.AzureStackHCI/virtualHardDisks/$($workload.name)-$($diskDefinition.role)" -AllowNotFound
             Assert-OwnedResource $disk $Answers.deploymentName $hash
@@ -958,6 +990,11 @@ function Start-WorkloadDeployment {
     $summary = Get-WorkloadSummary $answers.workloads
     Write-Output ("Plan: {0} VMs, {1} vCPU, {2} MiB RAM, {3} data disks / {4} GiB. OS-disk suggestions: {5} GiB ({6} unspecified); actual OS capacity is inherited from images, not resized." -f
         $summary.vmCount, $summary.processors, $summary.memoryMB, $summary.dataDiskCount, $summary.dataDiskGB, $summary.suggestedOsDiskGB, $summary.unspecifiedOsDiskCount)
+    $performance = Get-GuestPerformanceSettings $answers
+    if ($performance.enabled) {
+        $samplesPerDay = 86400 / $performance.sampleSeconds
+        Write-Output ("Guest performance OPT-IN: update each owned per-machine DCR, same selected workspace, Microsoft-Perf -> Perf, every {0}s. CPU total + available memory + disk-free percent per exposed logical-disk instance. Approximate rows/day = {1} x sum(2 + disk instances per VM); cardinality/availability must be measured, not a byte/price quote. Additional ingestion, retention and query charges apply. Preflight checks existing inherited routes; policy can add routes later. No service checks or host Insights enabled." -f $performance.sampleSeconds, $samplesPerDay)
+    }
     if ($Mode -eq 'Validate') { Write-Output 'Answer file is valid. Offline only; Azure resources, capacity, RBAC and guest readiness have not been checked.'; return }
     if (!$answers.workloads.Count) { Write-Output 'All workload counts are zero. No Azure connection, imports, password reads or deployments were performed.'; return }
     try {
@@ -999,6 +1036,8 @@ function Start-WorkloadDeployment {
             workloads = @{ value = $resolved }
             deploymentSet = @{ value = $answers.deploymentName }
             runId = @{ value = [guid]::NewGuid().ToString() }
+            guestPerformanceEnabled = @{ value = $performance.enabled }
+            performanceSampleSeconds = @{ value = $performance.sampleSeconds }
         }
         Import-MissingImages $answers $plan $TimeoutSeconds
         $deploymentId = "/subscriptions/$($answers.subscriptionId)/resourceGroups/$($answers.resourceGroup)/providers/Microsoft.Resources/deployments/$($answers.deploymentName)"

@@ -39,6 +39,19 @@
     "logicalNetworkId": { "$ref": "#/definitions/resourceId" },
     "storageContainerId": { "$ref": "#/definitions/resourceId" },
     "logAnalyticsWorkspaceId": { "$ref": "#/definitions/resourceId" },
+    "monitoring": {
+      "type": "object", "additionalProperties": false, "required": ["guestPerformance"],
+      "properties": {
+        "guestPerformance": {
+          "type": "object", "additionalProperties": false, "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "samplingFrequencyInSeconds": { "enum": [60, 300], "default": 60 }
+          },
+          "description": "Explicit billable Perf opt-in for every enabled workload. Omitted/disabled preserves logs-only collection. Preflight refuses inherited performance collection or unreadable associations. No recurring service checks."
+        }
+      }
+    },
     "adminUsername": { "type": "string", "minLength": 3, "maxLength": 20, "pattern": "^[a-z][a-z0-9_]*$" },
     "passwordSource": {
       "oneOf": [

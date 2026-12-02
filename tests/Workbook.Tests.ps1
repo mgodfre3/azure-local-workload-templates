@@ -28,7 +28,7 @@ Describe 'Offline native fleet Workbook' {
                 ($member.WorkspaceId -split '/')[2] | Should -Be ($member.StampId -split '/')[2]
             }
             $book = New-FleetWorkbook $config
-            $book.items.Count | Should -Be 18
+            $book.items.Count | Should -Be 20
             $queries = @($book.items | Where-Object { $_.type -eq 3 -and $_.content.queryType -eq 0 })
             foreach ($query in $queries) {
                 $query.content.query | Should -Not -Match '__[A-Z_]+__'
@@ -163,6 +163,45 @@ Describe 'Offline native fleet Workbook' {
             $options = (Get-Panel $book 'health-tiles').content.tileSettings.rightContent.formatOptions.thresholdsGrid
             @($options | Where-Object thresholdValue -eq 'Failed')[0].representation | Should -Be critical
             @($options | Where-Object operator -eq 'Default')[0].representation | Should -Be unknown
+        }
+
+        It 'uses compact schema-supported spacing and semantic colors alongside icons and readable status text' {
+            $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
+            foreach ($name in @('health-tiles','stamp-tiles','telemetry-tiles')) {
+                $item = Get-Panel $book $name
+                $item.styleSettings.padding | Should -Be '4px'
+                $settings = $item.content.tileSettings
+                $settings.rightContent.formatOptions.thresholdsOptions | Should -Be icons
+                $settings.secondaryContent.formatOptions.thresholdsOptions | Should -Be colors
+                $rules = $settings.secondaryContent.formatOptions.thresholdsGrid
+                ($rules.representation -join ',') | Should -Be 'green,red,yellow,gray'
+                ($rules.text -join ',') | Should -Be 'Good,Failed,Warning,Unknown'
+            }
+            (Get-Panel $book 'version-tiles').customWidth | Should -Be '50'
+            (Get-Panel $book 'stamp-storage-available').customWidth | Should -Be '50'
+            ($book | ConvertTo-Json -Depth 50) | Should -Not -Match '<style|font-family|background-color'
+        }
+
+        It 'keeps guest Perf separate with expected counter destinations, source time and absent/stale/future coverage' {
+            $config = Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer))
+            $book = New-FleetWorkbook $config
+            $query = (Get-Panel $book 'guest-performance').content.query
+            $query | Should -Match 'join kind=leftouter Samples on WorkspaceId, ResourceId, Metric'
+            $query | Should -Match 'dynamic\(\["CPU","Available memory","Disk free"\]\)'
+            $query | Should -Match 'arg_max\(TimeGenerated, CounterValue\).*Metric, InstanceName'
+            $query | Should -Match 'LogicalDisk", "Logical Disk'
+            $query | Should -Match 'Available MBytes", "Available MBytes Memory'
+            $query | Should -Match 'TimeGenerated < ago\(15m\)'
+            $query | Should -Match 'Unknown: destination not selected'
+            $query | Should -Match 'Unknown: no matching Perf sample'
+            $query | Should -Match 'Unknown: future sample'
+            $query | Should -Match 'isnull\(CounterValue\)'
+            $query | Should -Not -Match 'coalesce|fill|Healthy|CounterValue=0'
+            $query | Should -Not -Match ',\s*datatable\s*\('
+            foreach ($workspace in $config.workspaces) {
+                $query | Should -Match ([regex]::Escape("workspace(`"$workspace`").Perf"))
+            }
+            (Get-Panel $book 'guest-collection-contract').content.json | Should -Match 'off by default'
         }
 
         It 'queries solution version and stamp hardware without passing off guest versions or metrics as stamp values' {

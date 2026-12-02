@@ -11,6 +11,9 @@ The Workbook is an **at-a-glance fleet dashboard** with native clickable status/
 3. **Platform/version:** native Azure Resource Graph (ARG) queries show control-plane fields, source timestamps, reported node/core/memory capacity, and solution-bundle version from the exact stamp's `updateSummaries/default.properties.currentVersion`. This is not guest OS, Arc agent or cluster OS-build version. Missing fields/resources/index coverage yield Unknown. Version last-updated and last-checked are exposed separately; query time is not a new platform measurement.
 4. **Stamp CPU/memory/storage:** native Azure Monitor Metrics charts target `Microsoft.AzureStackHCI/clusters`, split by resource/node (storage also LUN), not workload guest counters. CPU is maximum percent per bucket; memory used/available and volume total/available are average bytes per bucket. No sum across time/nodes or replicated volumes is presented as capacity. Reported cores and installed memory in the inventory are capacity, not utilization. Source times/ages and chart timestamps expose age; no current utilization or good health is fabricated from absent/old series.
 5. **Resource -> evidence:** tables retain exact expected resource/workspace rows and last Heartbeat, and show up to 200 latest collected Windows Event/Linux Syslog warnings/errors, with deployment markers explicitly labeled deployment-only. ARM IDs open native resource overview blades.
+6. **Guest performance:** an optional-data `Perf` table shows latest observed CPU-total percent, available memory in MiB and logical-disk-free percent, retaining each instance, expected workload/destination/counter category, sample timestamp and age. Windows `LogicalDisk` and Linux `Logical Disk`, plus their OS-specific available-memory counter names, are mapped explicitly. Missing/stale/future samples stay Unknown, not zero or proof that collection is disabled. Disk instances are not added into a misleading capacity total. These are guest samples, never stamp utilization or service availability.
+
+The compact layout uses the native Segoe/portal typography, Markdown heading hierarchy, supported step margin/padding, paired half-width inventory/ingestion panels and native semantic threshold colors **with status text and icons**. It uses no custom CSS, font override or fake Azure screenshot. Azure controls remain responsible for theme/contrast rendering; verify the imported result in your portal/theme.
 
 Stamp, resource, workspace and time-window parameters are native Workbook controls. Initial selection includes every configured stamp/resource/workspace. Filters are intersected, not inferred from resource-group names or prefixes. Counts are for the selected population, never a certification of hidden members. Stamp rows remain visible when narrowing the workload-resource population. Deselecting a workspace excludes its telemetry but **does not remove expected rows**: coverage becomes `Unknown: destination not selected`. Native metric scope is independently labeled and defaults to all declared stamps; choose the same stamp in that picker for metric drilldown. It is not affected by Logs workspace/resource filters. Clear resource drilldown when choosing a different stamp to avoid an empty intersection.
 
@@ -95,6 +98,52 @@ Cluster platform Metrics require the customer's existing `AzureEdgeTelemetryAndD
 
 The minimum follow-on for service availability is an explicitly approved recurring, authenticated service-check mechanism with timestamped structured results, exact stamp/resource identity, success/failure/unknown status, check cadence and expiry. It must define stale/missing-result behavior, credential handling, resource/cost/permission scope and whether checks are guest-local or external peer checks. Only then can new queries report current check outcomes. This milestone implements no scheduler, paid custom ingestion, hosted app, fault injection, alerting or inferred uptime.
 
+## Optional guest performance collection
+
+The **default** owned per-machine DCR collects Windows System/Application levels 1-3 (`Microsoft-Event` -> `Event`) or Linux facilities `auth`, `authpriv`, `daemon`, `syslog`, `user` at Warning+ (`Microsoft-Syslog` -> `Syslog`). AMA also emits `Heartbeat`. It does not collect every event, information-level application access logs, Security auditing, SQL internals or recurring HTTP/SMB/SQL health. A quiet warnings panel is not proof of agent failure.
+
+| Detail | Source and prerequisite | What an empty result means |
+| --- | --- | --- |
+| Agent ingestion | `Heartbeat`, each expected resource/workspace | Unknown; check access, time, agent and association |
+| OS warning/error evidence | Filtered `Event` / `Syslog` above | Possibly no qualifying events; not a health verdict |
+| Guest CPU/memory/disk | Opt-in `performanceCounters` -> `Microsoft-Perf` -> `Perf` (or an independently managed existing source) | Unknown; could be unconfigured, inaccessible, mismapped or stale |
+| VM provisioning/power and Arc connectivity | Azure Local VM-instance ARM fields and Arc machine ARM/ARG, not guest Event logs | DCR changes do not fix ARM access or indexing; this dashboard displays provisioning/Arc connectivity, not a separately verified VM power state |
+| Host/stamp CPU/memory/storage | Cluster platform Metrics / existing AzureEdgeTelemetryAndDiagnostics | Requires cluster metrics permissions and platform collection; guest Perf cannot replace it |
+| Solution version | Exact update-summary resource `properties.currentVersion` in ARG | Can be unreadable/unindexed; not a guest counter |
+| Rich stamp health/Insights | Separately configured supported host AMA/DCR + Health/SDDC events | Not enabled by this project |
+| Workload service health | Approved recurring authenticated observations | Not configured; one-time deployment markers are insufficient |
+
+After reviewing existing routes, costs and change scope, this **deployment-answer** option enables guest counters for every enabled workload (it is not a Workbook-answer field):
+
+```json
+"monitoring": {
+  "guestPerformance": {
+    "enabled": true,
+    "samplingFrequencyInSeconds": 60
+  }
+}
+```
+
+Omit it or use `enabled: false` to preserve logs-only behavior. Supported cadences are **60 seconds** (default when explicitly enabled) or **300 seconds**. The unchanged generic example remains logs-only to prevent accidental paid collection. Offline `Deploy-Workloads.ps1 -Mode Validate` previews the intended DCR updates, selected destination, sampling and cost model without Azure access. No live change follows from merely exporting/importing the Workbook.
+
+The opt-in updates each **existing owned `<machine>-collection` DCR** and preserves its `workload-logs` association, OS log sources, tags, region and selected workspace. It does not add another agent/association, grant roles, enable host Insights or install service probes. Monitoring is mutable separately from VM/disk configuration: the immutable VM ownership hash is unchanged. Normal launcher ownership and collision gates still apply. Deploy mode is an explicit workload deployment, not a monitoring-only repair command; review its full plan and ARM what-if before approving it for existing VMs. Direct Bicep users must perform the same route review themselves.
+
+To roll back after an approved trial, set `enabled: false` (or remove the option), review the full deployment again and explicitly apply it: the owned DCR returns to its logs-only sources/flow, leaving existing stored `Perf` records under the workspace's retention policy. It does not delete data or modify independently managed routes. Removing a panel/importing another Workbook alone never stops ingestion.
+
+| OS-specific counter specifiers | Meaning |
+| --- | --- |
+| Windows `\Processor(_Total)\% Processor Time`; Linux `Processor(_Total)\% Processor Time` | Guest total CPU % |
+| Windows `\Memory\Available MBytes`; Linux `Memory\Available MBytes Memory` | Available guest memory MiB, not used % |
+| Windows `\LogicalDisk(*)\% Free Space`; Linux `Logical Disk(*)\% Free Space` | Free % per exposed logical-disk instance (including totals if emitted); not physical storage capacity |
+
+Rules remain explicitly Windows/Linux-kind with only that OS's syntax. `Microsoft-Perf` has the standard `TimeGenerated`, `_ResourceId`, `ObjectName`, `CounterName`, `InstanceName`, `CounterValue` schema; there is no custom table or metrics-preview destination. Actual counter/instance availability depends on the guest. The Workbook does not convert an unavailable counter into zero.
+
+Preflight enumerates **all readable machine DCR associations**, then reads referenced rules before enabling this option on existing VMs. Any independent performance source, VM Insights source or Perf/InsightsMetrics stream blocks opt-in rather than silently duplicating or removing collection. Unreadable routes fail preflight; absence cannot be inferred from denied access. New VMs have no preexisting routes at preflight, so staged convergence repeats the check immediately before enabling owned monitoring. Policy can create routes later; this point-in-time check is not a continuous duplicate detector or assurance against policy races. Reuse an existing suitable route instead of adding these counters when it already provides coverage. Default logs-only deployments do not incur the additional discovery calls.
+
+**Cost preview:** with `s` seconds between samples and `d_i` exposed logical-disk instances on VM `i`, nominal rows/day are `(86400 / s) * sum(2 + d_i)` if every configured series emits one row/sample. At 60s the multiplier is 1,440; at 300s it is 288. This is a planning formula, not measured volume, a guaranteed record count or a price quote; agent aggregation/availability and disk cardinality can differ. Estimate GiB from measured `_BilledSize`/billable rows after an approved bounded trial and apply your region/tier/retention prices. Ingestion, retention and query/data-scan charges may increase. No collection was enabled while implementing this option.
+
+**Verification before green:** authorized operators must inspect current DCR JSON/associations and query exact-resource `Perf`, `Event`, `Syslog` and `Heartbeat` with sample/source timestamps. `InsightsMetrics` may be populated by an inherited VM Insights route, but this Workbook's optional guest view targets `Perf`; it does not pretend those schemas are interchangeable. An HTTP403 is an identity/RBAC boundary, not evidence that the customer is not collecting data. Do not retry denied queries or enable duplicates to mask it.
+
 ## Validation and sources
 
 `.\scripts\Test.ps1` includes offline Workbook tests: multi-stamp/workspace identity isolation, expected destinations and Unknown paths, invalid/duplicate inputs, existing answer expansion, no credential-field serialization, generated Notebook/parameters round-trip and Bicep resource boundaries. It does not deploy a Workbook or execute Log Analytics queries.
@@ -112,3 +161,8 @@ The minimum follow-on for service availability is an explicitly approved recurri
 - [Customer Azure Local platform Metrics and prerequisites](https://learn.microsoft.com/azure/azure-local/manage/monitor-cluster-with-metrics)
 - [First-party native metric identifiers/dimensions](https://github.com/microsoft/Application-Insights-Workbooks/blob/master/Workbooks/Azure%20Stack%20HCI/PerformanceMetrics/SingleCluster/Single%20cluster%20Performance%20Metrics.workbook)
 - [Azure Local Insights supported host collection](https://learn.microsoft.com/azure/azure-local/manage/monitor-single-23h2)
+- [AMA performance data and duplicate OS counter warning](https://learn.microsoft.com/azure/azure-monitor/vm/data-collection-performance)
+- [DCR performance source/stream examples](https://learn.microsoft.com/azure/azure-monitor/data-collection/data-collection-rule-samples#performance-counters)
+- [Linux counter-name reference (legacy agent documentation; names only, not installation guidance)](https://learn.microsoft.com/previous-versions/azure/azure-monitor/agents/data-sources-performance-counters#linux-performance-counters)
+- [Standard Perf table schema](https://learn.microsoft.com/azure/azure-monitor/reference/tables/perf)
+- [Workbook native step styling schema](https://github.com/microsoft/Application-Insights-Workbooks/blob/master/schema/workbook.json)
