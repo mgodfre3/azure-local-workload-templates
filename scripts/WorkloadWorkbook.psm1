@@ -16,6 +16,9 @@ function Read-WorkbookMembership {
     $performanceMembers = @()
     $hosts = @()
     $disks = @()
+    $services = @()
+    $serviceIds = @{}
+    $probeStamps = @{}
     $policy = @{cpuUsedPercent=@{warning=80;critical=95};memoryUsedPercent=@{warning=85;critical=95};diskUsedPercent=@{warning=80;critical=90}}
     if ($answer.ContainsKey('metricPolicy')) { $policy = $answer.metricPolicy }
     foreach ($threshold in $policy.Values) {
@@ -60,6 +63,20 @@ function Read-WorkbookMembership {
             if (($id -split '/')[2] -notmatch '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$') { throw 'Invalid subscription GUID in machine ARM identity.' }
             if ($machineIds.ContainsKey($id) -or $hostIds.ContainsKey($id)) { throw 'Duplicate or ambiguous machine membership across stamps/host roles.' }
             $machineIds[$id] = $true
+            if ($workload.ContainsKey('serviceCheck')) {
+                $service=$workload.serviceCheck
+                $serviceProfiles=@{HttpContent=@('iisServer','webServer');SqlQuery=@('sqlServer');SmbRead=@('fileServer')}
+                $probe=$service.probeResourceId.ToLowerInvariant()
+                $serviceWorkspace=$service.workspaceResourceId.ToLowerInvariant()
+                $serviceKey="$probe/$($service.checkId)"
+                if ($workload.profile -notin $serviceProfiles[$service.checkType] -or $serviceWorkspace -notin $workspaces -or
+                    $serviceIds.ContainsKey($serviceKey) -or ($probeStamps.ContainsKey($probe) -and $probeStamps[$probe] -ne $stampId)) {
+                    throw 'Service profile, workspace, check identity or probe/stamp mapping is invalid.'
+                }
+                $serviceIds[$serviceKey]=$true
+                $probeStamps[$probe]=$stampId
+                $services+=@{StampId=$stampId;ResourceId=$id;CheckId=$service.checkId;CheckType=$service.checkType;ProbeId=$probe;WorkspaceId=$serviceWorkspace}
+            }
             if ($workload.ContainsKey('requiredDiskInstances')) {
                 $instances = @($workload.requiredDiskInstances | ForEach-Object {
                     if ($workload.profile -in 'webServer','linuxApp') { $_ } else { $_.ToLowerInvariant() }
@@ -107,7 +124,7 @@ function Read-WorkbookMembership {
     if ($machineIds.Count -gt 500 -or $members.Count -gt 1000 -or $performanceMembers.Count -gt 1000) { throw 'Workbook membership exceeds the 500-machine/1000-destination-row bound.' }
     if ($hosts.Count -gt 1000) { throw 'Host membership exceeds the 1000-destination-row bound.' }
     if ($disks.Count -gt 1000) { throw 'Required disk inventory exceeds the 1000-instance bound.' }
-    @{ answer = $answer; members = $members; performanceMembers = $performanceMembers; hosts=$hosts; disks=$disks; policy=$policy; workspaces = @($workspaceIds.Keys | Sort-Object); inputPaths = $inputPaths }
+    @{ answer = $answer; members = $members; performanceMembers = $performanceMembers; hosts=$hosts; disks=$disks; services=$services; policy=$policy; workspaces = @($workspaceIds.Keys | Sort-Object); inputPaths = $inputPaths }
 }
 
 function ConvertTo-KqlString([string]$Value) {
@@ -373,7 +390,30 @@ HostSummary
         Replace('__HOST_SNAPSHOTS__', ($hostSnapshots.Replace('__RESULT__', '') -replace '\bMembership\b', 'HostMembership')).
         Replace('__ALL_IDS__', (($expected.ResourceId | ForEach-Object { ConvertTo-KqlString $_ }) -join ',')).
         Replace('__EXPECTED__', (ConvertTo-Json -InputObject $expected -Depth 10 -Compress))
-    $assessment = $operational.Replace('__RESULT__', $metrics + @'
+    $serviceRows = foreach ($service in $Configuration.services) {
+        (@('StampId','ResourceId','CheckId','CheckType','ProbeId','WorkspaceId') | ForEach-Object { ConvertTo-KqlString $service[$_] }) -join ','
+    }
+    $serviceMembership = "let ServiceMembership = datatable(StampId:string, ResourceId:string, CheckId:string, CheckType:string, ProbeId:string, WorkspaceId:string)[`n" +
+        ($serviceRows -join ",`n") + @'
+
+]
+| where StampId in~ ({Stamps}) and ResourceId in~ ({Resources}) and WorkspaceId in~ ({Workspaces})
+| where '{FocusStamp}' == '*' or StampId =~ '{FocusStamp}';
+'@
+    $serviceSources = foreach ($workspace in $workspaces) {
+        $literal = ConvertTo-KqlString $workspace
+        @'
+(union isfuzzy=true workspace(__WORKSPACE__).Event,
+    (datatable(TimeGenerated:datetime, _ResourceId:string, EventLog:string, EventID:int, Source:string, EventData:string, RenderedDescription:string)[])
+| project WorkspaceId=__WORKSPACE__, ProbeId=tolower(_ResourceId), TimeGenerated, EventLog, EventID, Source, EventData, RenderedDescription)
+'@.Replace('__WORKSPACE__', $literal)
+    }
+    $serviceFreshness = if ($answer.ContainsKey('serviceFreshnessMinutes')) { $answer.serviceFreshnessMinutes } else { 12 }
+    $serviceQuery = (Get-Content (Join-Path $script:Root 'workbooks\queries\service-checks.kql') -Raw).
+        Replace('__SERVICE_MEMBERSHIP__', $serviceMembership).
+        Replace('__SERVICE_EVENT_SOURCES__', ('union ' + ($serviceSources -join ",`n"))).
+        Replace('__SERVICE_FRESHNESS__', [string]$serviceFreshness)
+    $assessment = $operational.Replace('__RESULT__', $metrics + $serviceQuery + @'
 
 let AssessedRows = OperationalRows
 | join kind=leftouter MetricRollup on ResourceId
@@ -381,7 +421,14 @@ let AssessedRows = OperationalRows
 | extend Status=case(Kind == "Stamp", OperationalStatus,
     OperationalStatus == "Failed" or MetricStatus == "Failed", "Failed",
     OperationalStatus == "Warning" or MetricStatus == "Warning", "Warning",
-    OperationalStatus != "Good" or MetricStatus != "Good", "Unknown", "Good");
+    OperationalStatus != "Good" or MetricStatus != "Good", "Unknown", "Good")
+| join kind=leftouter ServiceRollup on ResourceId
+| extend PolicyStatus=Status
+| extend ServiceHealth=case(Kind == "Stamp", "Not applicable", Profile in ("windowsApp","linuxApp"), "Base guest only",
+        ServiceConfigured, ServiceStatus, "Not configured"),
+    HealthReason=iff(ServiceConfigured, ServiceReason, HealthReason)
+| extend Status=case(Status == "Failed" or ServiceStatus == "Failed", "Failed",
+    Status == "Warning", "Warning", ServiceConfigured and ServiceStatus != "Good", "Unknown", Status);
 __RESULT__
 '@)
     $assessmentRollup = Get-WorkbookRollup -WarningsFirst
@@ -404,7 +451,7 @@ datatable(Title:string)["Workloads","Stamps","Assessed members"]
 | extend DisplayOrder=case(Title == "Workloads", 0, Title == "Stamps", 1, 2)
 | order by DisplayOrder asc
 "@
-    $parents = Set-WorkbookStatusPanel (Set-WorkbookTiles (New-WorkbookQuery 'health-tiles' 'Fleet - operations + workload metric policy; not application availability' ($assessment.Replace('__RESULT__', $operationalParents)) $workspaces[0]) 'Focus' 'FocusKind')
+    $parents = Set-WorkbookStatusPanel (Set-WorkbookTiles (New-WorkbookQuery 'health-tiles' 'Fleet - operations, metric policy and declared peer checks' ($assessment.Replace('__RESULT__', $operationalParents)) $workspaces[0]) 'Focus' 'FocusKind')
     $parents.content.exportedParameters += @{fieldName='AllResources';parameterName='FocusResource';parameterType=2}
     $parents.content.tileSettings.leftContent = @{columnMatch='Good';formatter=12}
     $operationalStamps = @"
@@ -425,7 +472,7 @@ AssessedRows
 | where '{FocusKind}' == '*' or Kind == '{FocusKind}'
 | extend EvidenceResource=iff(Kind == "Workload", ResourceId, "*")
 | project Stamp, StampId, Kind, ResourceId, EvidenceResource, Profile, Status, OperationalReason, ServiceHealth, HealthReason,
-    OperationalStatus, MetricStatus, MetricReasons, Provisioning, Connectivity, ClusterConnectivity, SampleTime, ReportedAt, LastSync, QueryAsOf, Source
+    OperationalStatus, MetricStatus, MetricReasons, ServiceAsOf, DurationMs, ProbeId, CheckType, Provisioning, Connectivity, ClusterConnectivity, SampleTime, ReportedAt, LastSync, QueryAsOf, Source
 | order by Stamp asc, Kind asc, ResourceId asc
 '@)) $workspaces[0]
     $statusDetail.content.exportedParameters = @(@{fieldName='EvidenceResource';parameterName='FocusResource';parameterType=2;defaultValue='*'})
@@ -455,7 +502,7 @@ AssessedRows
 AssessedRows
 | where Kind == "Workload"
 | extend Title=strcat(Stamp, " / ", tostring(split(ResourceId, "/")[-1])), Display=MetricDisplay,
-    Subtitle=strcat(Profile, " | svc unassessed | ", iff(isnull(MetricAsOf), "no sample", strcat(format_datetime(MetricAsOf, "MM-dd HH:mm"), "Z"))),
+    Subtitle=strcat(Profile, " | svc ", ServiceHealth, " | ", iff(isnull(MetricAsOf), "no sample", strcat(format_datetime(MetricAsOf, "MM-dd HH:mm"), "Z"))),
     ShowDetails="no", Focus="Workload"
 | project Title, Subtitle, Display, Status, StampId, ResourceId, Focus, ShowDetails, OperationalStatus, MetricStatus, MetricReasons, ServiceHealth, HealthReason
 | order by Title asc
@@ -479,7 +526,7 @@ MetricAssessments
 AssessedRows
 | where Kind == "Workload" and ResourceId =~ '{FocusResource}'
 | project ResourceId, Status, OperationalStatus, OperationalReason, MetricStatus, MetricReasons, ServiceHealth, HealthReason,
-    Provisioning, Connectivity, ReportedAt, LastSync, MetricAsOf, QueryAsOf
+    Provisioning, Connectivity, ReportedAt, LastSync, MetricAsOf, ServiceAsOf, DurationMs, ProbeId, CheckType, QueryAsOf
 '@)) $workspaces[0]
     $workloadState.content.gridSettings.formatters += @(
         (New-WorkbookStatusFormat),
@@ -579,15 +626,24 @@ Coverage
                 @{value=$_.clusterResourceId.ToLowerInvariant();label=$_.label}
             }) -Depth 10 -Compress)}
     )
-    $telemetryTileResult = @'
-Coverage
-| where '{FocusStamp}' == '*' or StampId =~ '{FocusStamp}'
-| summarize Destinations=count(), FreshDestinations=countif(Fresh) by StampId, Stamp, ResourceId
-| summarize Total=count(), FreshAgents=countif(Destinations == FreshDestinations)
-| extend Status="Unknown", Display=strcat("0 / ", Total), Title="Service checks", Focus="*",
-    Subtitle=strcat(FreshAgents, "/", Total, " agents reporting; recurring service checks not configured")
-'@
-    $telemetryTiles = Set-WorkbookStatusPanel (Set-WorkbookTiles (New-WorkbookQuery 'telemetry-tiles' 'Service checks not configured; agent ingestion is separate' ($heartbeat.Replace('__RESULT__', $telemetryTileResult)) $workspaces[0]) 'Focus' 'FocusKind')
+    $telemetryTileResult = @"
+AssessedRows
+| where Kind == "Workload" and Profile !in ("windowsApp","linuxApp")
+| summarize Total=count(), Good=countif(ServiceHealth == "Good"), Failed=countif(ServiceHealth == "Failed"),
+    Warning=long(0), Unknown=countif(ServiceHealth !in ("Good","Failed"))
+| extend Status=$assessmentRollup, Display=strcat(Good, " / ", Total), Title="Application checks", Focus="*",
+    ShowDetails="yes", Subtitle=strcat(Good, "/", Total, " pass; ", Failed, " failed; ", Unknown, " unassessed | base guests excluded")
+"@
+    $telemetryTiles = Set-WorkbookStatusPanel (Set-WorkbookTiles (New-WorkbookQuery 'telemetry-tiles' 'Peer application checks - base guests excluded' ($assessment.Replace('__RESULT__', $telemetryTileResult)) $workspaces[0]) 'Focus' 'FocusKind')
+    $telemetryTiles.content.exportedParameters += @{fieldName='ShowDetails';parameterName='ShowDetails';parameterType=2}
+    $serviceDetails = New-WorkbookQuery 'service-check-details' 'Peer checks - five-minute schedule; exact source, result age and latency' ($serviceQuery + @'
+
+ServiceRollup
+| where '{FocusResource}' == '*' or ResourceId =~ '{FocusResource}'
+| project ResourceId, CheckId, CheckType, Status=ServiceStatus, ServiceReason, ServiceAsOf, RecordedAt, StartedAt, DurationMs, ProbeId, StampId, WorkspaceId, InvocationId, QueryAsOf
+| order by ResourceId asc
+'@) $workspaces[0]
+    $serviceDetails.content.gridSettings.formatters += (New-WorkbookStatusFormat)
     $telemetryTiles.customWidth = '50'
     $versionTiles.customWidth = '50'
     $events = $events.Replace('| take 200', @'
@@ -595,6 +651,7 @@ Coverage
 | where '{FocusResource}' == '*' or ResourceId =~ '{FocusResource}'
 | take 200
 '@)
+    $serviceBanner = if ($Configuration.services.Count) { 'Application services: declared peer checks; see source age/coverage.' } else { 'Application services: unassessed (no declared peer checks).' }
     $book = @{
         version = 'Notebook/1.0'; isLocked = $false
         '$schema' = 'https://github.com/microsoft/Application-Insights-Workbooks/blob/master/schema/workbook.json'
@@ -602,7 +659,7 @@ Coverage
         items = @(
             @{type=1;name='coverage-warning';content=@{json=@"
 ## Azure Local instruments
-**Workload cards:** operations + CPU / memory / disk policy. **Application services: unassessed.** Click a workload for details.
+**Workload cards:** operations + CPU / memory / disk policy + explicitly configured peer checks. **$serviceBanner** Base guests are not applications. Click a workload for details.
 "@}},
             @{type=9;name='fleet-filters';content=@{version='KqlParameterItem/1.0';style='pills';parameters=$parameters}},
             $parents,
@@ -611,9 +668,9 @@ Coverage
             $telemetryTiles,
             $workloadCards,
             @{type=12;name='selected-workload';conditionalVisibility=@{parameterName='FocusResource';comparison='isNotEqualTo';value='*'}
-                content=@{version='NotebookGroup/1.0';groupType='editable';loadType='lazy';title='Selected workload';items=@($workloadState,$workloadDetails)}},
+                content=@{version='NotebookGroup/1.0';groupType='editable';loadType='lazy';title='Selected workload';items=@($workloadState,$workloadDetails,$serviceDetails)}},
             @{type=1;name='dashboard-contract';content=@{json=@'
-**Good / Failed / Warning / Unknown.** Guest policy: all required CPU / memory / disk samples plus operations; not service health. Readiness is an aged snapshot, not an outage.
+**Good / Failed / Warning / Unknown.** Guest policy: required CPU / memory / disk samples, operations and any declared peer check. Application tile excludes base guests. Readiness is an aged snapshot, not an outage.
 
 ### Stamp utilization - {VersionStamp:label}
 '@}},
@@ -623,6 +680,7 @@ Coverage
             @{type=12;name='drilldown';conditionalVisibility=@{parameterName='ShowDetails';comparison='isEqualTo';value='yes'}
                 content=@{version='NotebookGroup/1.0';groupType='editable';loadType='lazy';title='Selected member evidence';items=@(
             $statusDetail,
+            (New-WorkbookQuery 'service-overview' 'Application checks - exact peer results; base guests excluded' ($serviceQuery + "`nServiceRollup | project ResourceId, CheckId, CheckType, ServiceStatus, ServiceReason, ServiceAsOf, DurationMs, ProbeId, WorkspaceId, InvocationId") $workspaces[0]),
             (New-WorkbookResourceQuery 'platform-version' 'Reported stamp hardware capacity (inventory, not utilization)' $capacity $subscriptions),
             @{type=1;name='platform-metrics-contract';content=@{json=@'
 ### Stamp performance
@@ -680,7 +738,7 @@ function Export-WorkloadWorkbook {
         workspaceResourceIds = $configuration.workspaces
         creates = @('One shared Microsoft.Insights/workbooks resource only')
         hostResourceIds = @($configuration.hosts | ForEach-Object { $_.ResourceId } | Sort-Object -Unique)
-        coverage = 'Native status tiles + exact ARG membership/control-plane status + solution version + existing host SDDC CPU/memory/logical-volume snapshots + Heartbeat/Event/Syslog + observed guest Perf; recurring health unavailable'
+        coverage = 'Native status tiles + exact ARG membership/control-plane status + solution version + existing host SDDC snapshots + Heartbeat/Event/Syslog + guest metrics + optional exact-source peer service evidence; base guests are not applications'
         costs = 'No new agents, tables, ingestion, alerts or schedulers; existing Logs query/data-scan charges and retention costs may apply'
         permissions = 'Deployment: scoped deployments/write and workbooks/write; viewers: workbooks/read, resource/ARG read for every declared stamp/machine/update summary, query/read for every configured workspace. No grants are made.'
     }

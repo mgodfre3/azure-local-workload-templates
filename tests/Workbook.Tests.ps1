@@ -41,12 +41,13 @@ Describe 'Offline native fleet Workbook' {
             foreach ($member in $config.members) {
                 ($member.WorkspaceId -split '/')[2] | Should -Be ($member.StampId -split '/')[2]
             }
+
             $book = New-FleetWorkbook $config
             $book.items.Count | Should -Be 13
-            $queries = @(Get-WorkbookItems $book | Where-Object { $_.type -eq 3 -and $_.content.queryType -eq 0 -and $_.name -notlike 'host-*' })
+            $queries = @(Get-WorkbookItems $book | Where-Object { $_.type -eq 3 -and $_.content.queryType -eq 0 -and $_.name -notlike 'host-*' -and $_.name -notlike 'service-*' })
             foreach ($query in $queries) {
                 $query.content.query | Should -Not -Match '__[A-Z_]+__'
-                $query.content.query | Should -Match 'join kind=(leftouter|inner).*WorkspaceId, ResourceId'
+                $query.content.query | Should -Match 'join kind=(leftouter|inner).*WorkspaceId, (ResourceId|ProbeId)'
                 foreach ($id in $config.workspaces + @($config.members.ResourceId)) {
                     $query.content.query | Should -Match ([regex]::Escape($id))
                 }
@@ -56,6 +57,25 @@ Describe 'Offline native fleet Workbook' {
             @($choices | Where-Object name -eq 'Resources')[0].value.Count | Should -Be 3
             @($choices | Where-Object name -eq 'Workspaces')[0].value.Count | Should -Be 2
             ($choices | ConvertTo-Json -Depth 15) | Should -Not -Match 'Boston|ACX|migodfre'
+        }
+
+        It 'binds opt-in service results to exact probe/stamp/workspace identities and never invents base applications' {
+            $a=New-WorkbookAnswer
+            $w=@($a.stamps[0].workloads|Where-Object profile -eq 'webServer')[0]
+            $w.serviceCheck=@{checkId='web';checkType='HttpContent';probeResourceId=$w.resourceId;workspaceResourceId=$a.stamps[0].workspaceResourceIds[0]}
+            $config=Read-WorkbookMembership (Write-WorkbookAnswer $a)
+            $config.services.Count | Should -Be 1
+            $book=New-FleetWorkbook $config
+            $query=(Get-Panel $book 'service-check-details').content.query
+            $query | Should -Match 'join kind=inner ServiceMembership on WorkspaceId, ProbeId'
+            $query | Should -Match 'tolower\(tostring\(Payload.targetResourceId\)\) == ResourceId'
+            $query | Should -Match 'tolower\(tostring\(Payload.stampResourceId\)\) == StampId'
+            $query | Should -Match 'Stale probe result'
+            $query | Should -Match 'ago\(12m\)'
+            $query | Should -Match 'Variants != 1'
+            (Get-Panel $book 'workload-cards').content.query | Should -Match 'ServiceStatus == "Failed", "Failed"'
+            $w.profile='linuxApp'
+            { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*Service profile*'
         }
 
         It 'preserves expected missing destinations and treats missing, stale or future evidence as Unknown rather than healthy' {
@@ -165,9 +185,10 @@ Describe 'Offline native fleet Workbook' {
             @([regex]::Matches($query, 'join kind=leftouter hint.remote=left ControlState')).Count | Should -Be 2
             $query | Should -Not -Match 'ServiceHealth="Good"|"Healthy"|uptime'
             $coverage = (Get-Panel $book 'telemetry-tiles').content.query
-            $coverage | Should -Match 'Destinations == FreshDestinations'
-            $coverage | Should -Match 'Status="Unknown", Display=strcat\("0 / ", Total\)'
-            $coverage | Should -Not -Match 'Status=.*"Good"'
+            $coverage | Should -Match 'FreshDestinations == Destinations'
+            $coverage | Should -Match 'Profile !in \("windowsApp","linuxApp"\)'
+            $coverage | Should -Match 'Unknown=countif\(ServiceHealth !in \("Good","Failed"\)\)'
+            $coverage | Should -Match 'base guests excluded'
         }
 
         It 'evaluates the emitted rollup precedence for failed, missing, warning, all-good and empty populations' {
@@ -296,7 +317,7 @@ Describe 'Offline native fleet Workbook' {
             $card.content.visualization | Should -Be tiles
             $card.content.query | Should -Match 'AssessedRows\s*\| where Kind == "Workload"'
             $card.content.query | Should -Match 'join kind=leftouter MetricRollup on ResourceId'
-            $card.content.query | Should -Match 'svc unassessed'
+            $card.content.query | Should -Match 'svc ", ServiceHealth'
             $card.content.query | Should -Match 'Title=strcat\(Stamp, " / "'
             $card.content.query | Should -Not -Match "ResourceId =~ '\{FocusResource\}'"
             foreach ($binding in @(@('ResourceId','FocusResource'),@('StampId','FocusStamp'),@('Focus','FocusKind'),@('ShowDetails','ShowDetails'))) {

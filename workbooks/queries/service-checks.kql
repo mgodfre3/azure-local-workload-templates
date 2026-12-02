@@ -1,0 +1,36 @@
+__SERVICE_MEMBERSHIP__
+let ServiceCandidates = materialize(
+__SERVICE_EVENT_SOURCES__
+| where TimeGenerated {TimeRange} and TimeGenerated >= ago(1d)
+| where EventLog =~ "Application" and Source == "AzureLocal.WorkloadChecks" and EventID == 42001
+| extend Payload=parse_json(RenderedDescription)
+| extend Payload=iff(gettype(Payload) == "dictionary", Payload, parse_json(tostring(parse_xml(EventData).DataItem.EventData.Data)))
+| join kind=inner ServiceMembership on WorkspaceId, ProbeId
+| where isempty(tostring(Payload.checkId)) or tostring(Payload.checkId) == CheckId
+| extend InvocationId=tostring(Payload.invocationId), StartedAt=todatetime(Payload.startedAt),
+    CompletedAt=todatetime(Payload.completedAt), DurationMs=tolong(Payload.durationMs),
+    Result=tostring(Payload.status), ResultReason=tostring(Payload.reason)
+| extend ValidIdentity=toint(Payload.schemaVersion) == 1 and isnotnull(toguid(InvocationId))
+    and tostring(Payload.checkId) == CheckId and tolower(tostring(Payload.probeResourceId)) == ProbeId
+    and tolower(tostring(Payload.stampResourceId)) == StampId and tolower(tostring(Payload.targetResourceId)) == ResourceId
+    and tostring(Payload.checkType) == CheckType
+| summarize Variants=dcount(tostring(Payload)), arg_max(TimeGenerated, *) by ResourceId, CheckId, InvocationId
+| summarize arg_max(TimeGenerated, *) by ResourceId, CheckId
+| project ResourceId, CheckId, RecordedAt=TimeGenerated, StartedAt, CompletedAt, DurationMs, Result, ResultReason, ValidIdentity, Variants, InvocationId
+);
+let ServiceRollup = ServiceMembership
+| join kind=leftouter ServiceCandidates on ResourceId, CheckId
+| extend ServiceReason=case(
+    isnull(RecordedAt), "No matching probe result",
+    not(ValidIdentity) or isnull(ValidIdentity) or Variants != 1, "Invalid identity/schema or conflicting result",
+    isnull(StartedAt) or isnull(CompletedAt) or isnull(DurationMs) or DurationMs !between (0 .. 30000)
+        or CompletedAt < StartedAt or abs(datetime_diff('millisecond', CompletedAt, StartedAt) - DurationMs) > 5000,
+        "Invalid result timing",
+    RecordedAt > now()+2m or CompletedAt > now()+2m, "Future probe result",
+    CompletedAt < ago(__SERVICE_FRESHNESS__m) or RecordedAt < ago(__SERVICE_FRESHNESS__m), "Stale probe result",
+    Result !in ("Pass","Fail","Unknown") or not(ResultReason matches regex "^[A-Za-z]{1,48}$"), "Invalid result status/reason",
+    ResultReason)
+| extend ServiceStatus=case(
+    ServiceReason in ("Verified") and Result == "Pass", "Good",
+    Result == "Fail" and ServiceReason == ResultReason, "Failed", "Unknown"),
+    ServiceAsOf=CompletedAt, ServiceConfigured=true, QueryAsOf=now();

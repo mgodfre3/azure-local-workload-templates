@@ -1,0 +1,41 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Opt-in Windows peer service checks",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "probeResourceId", "stampResourceId", "probeName", "certificateThumbprint", "targets"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "probeResourceId": { "$ref": "#/definitions/machine" },
+    "stampResourceId": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[^/]+/providers/Microsoft\\.AzureStackHCI/clusters/[^/]+$" },
+    "probeName": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9-]{0,14}$" },
+    "certificateThumbprint": { "type": "string", "pattern": "^[A-Fa-f0-9]{40}$" },
+    "targets": {
+      "type": "array", "minItems": 1, "maxItems": 8,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["checkId", "resourceId", "profile", "type", "address"],
+        "properties": {
+          "checkId": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$" },
+          "resourceId": { "$ref": "#/definitions/machine" },
+          "profile": { "enum": ["iisServer", "webServer", "sqlServer", "fileServer"] },
+          "type": { "enum": ["HttpContent", "SqlQuery", "SmbRead"] },
+          "address": { "type": "string", "format": "ipv4" },
+          "expectedSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "credentialName": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$" },
+          "targetName": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9-]{0,14}$" },
+          "trustServerCertificate": { "type": "boolean", "default": false },
+          "shareName": { "const": "WorkloadChecks" }
+        },
+        "allOf": [
+          { "if": { "properties": { "type": { "const": "HttpContent" } } }, "then": { "required": ["expectedSha256"], "properties": { "profile": { "enum": ["iisServer", "webServer"] } } } },
+          { "if": { "properties": { "type": { "const": "SqlQuery" } } }, "then": { "required": ["credentialName", "targetName", "trustServerCertificate"], "properties": { "profile": { "const": "sqlServer" } } } },
+          { "if": { "properties": { "type": { "const": "SmbRead" } } }, "then": { "required": ["credentialName", "targetName", "shareName", "expectedSha256"], "properties": { "profile": { "const": "fileServer" } } } }
+        ]
+      }
+    }
+  },
+  "definitions": {
+    "machine": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[^/]+/providers/Microsoft\\.HybridCompute/machines/[^/]+$" }
+  }
+}
