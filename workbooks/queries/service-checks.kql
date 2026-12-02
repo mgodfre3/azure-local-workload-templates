@@ -1,6 +1,7 @@
 __SERVICE_MEMBERSHIP__
 let ServiceCandidates = materialize(
 __SERVICE_EVENT_SOURCES__
+| where WorkspaceId in~ ({Workspaces})
 | where TimeGenerated {TimeRange} and TimeGenerated >= ago(1d)
 | where EventLog =~ "Application" and Source == "AzureLocal.WorkloadChecks" and EventID == 42001
 | extend Payload=parse_json(RenderedDescription)
@@ -21,6 +22,7 @@ __SERVICE_EVENT_SOURCES__
 let ServiceRollup = ServiceMembership
 | join kind=leftouter ServiceCandidates on ResourceId, CheckId
 | extend ServiceReason=case(
+    WorkspaceId !in~ ({Workspaces}), "Service destination not selected",
     isnull(RecordedAt), "No matching probe result",
     not(ValidIdentity) or isnull(ValidIdentity) or Variants != 1, "Invalid identity/schema or conflicting result",
     isnull(StartedAt) or isnull(CompletedAt) or isnull(DurationMs) or DurationMs !between (0 .. 30000)

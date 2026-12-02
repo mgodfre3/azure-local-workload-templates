@@ -80,6 +80,29 @@ Describe 'Offline native fleet Workbook' {
             { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*Service profile*'
         }
 
+        It 'retains a configured service requirement when its separate destination is deselected' {
+            $a=New-WorkbookAnswer
+            $stamp=$a.stamps[0]
+            $extra=$a.stamps[1].workspaceResourceIds[0]
+            $stamp.workspaceResourceIds+= $extra
+            $w=@($stamp.workloads|Where-Object profile -eq 'webServer')[0]
+            $w.workspaceResourceIds=@($stamp.workspaceResourceIds[0])
+            $w.serviceCheck=@{checkId='web';checkType='HttpContent';probeResourceId=$w.resourceId;workspaceResourceId=$extra}
+            $book=New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer $a))
+            foreach($name in 'service-check-details','workload-cards','stamp-tiles','health-tiles'){
+                $query=(Get-Panel $book $name).content.query
+                $expected=($query -split 'let ServiceMembership =',2)[1] -split 'let ServiceCandidates =',2
+                $expected[0] | Should -Match ([regex]::Escape($extra.ToLowerInvariant()))
+                $expected[0] | Should -Not -Match '\{Workspaces\}'
+                $query | Should -Match 'where WorkspaceId in~ \(\{Workspaces\}\)'
+                $query | Should -Match 'WorkspaceId !in~ \(\{Workspaces\}\), "Service destination not selected"'
+                $query | Should -Match 'ServiceConfigured=true'
+                if($name -ne 'service-check-details'){
+                    $query | Should -Match 'ServiceConfigured and ServiceStatus != "Good", "Unknown"'
+                }
+            }
+        }
+
         It 'preserves expected missing destinations and treats missing, stale or future evidence as Unknown rather than healthy' {
             $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
             $query = (Get-Panel $book 'resource-coverage').content.query

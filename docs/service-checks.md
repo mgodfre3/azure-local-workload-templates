@@ -49,6 +49,8 @@ For each application workload, optional Workbook `serviceCheck` declares checkId
 
 A configured service failure rolls the workload/parent red; a missing configured result prevents all-good. Operational/metric warnings retain precedence over incomplete evidence. Unconfigured services remain explicitly unassessed. Base guests keep their own operational/metric assessment, not an invented HTTP/SQL application.
 
+Deselecting a service workspace filters observed results, not the declared requirement. The configured check remains Unknown with `Service destination not selected`, preventing its workload and parent from becoming green simply because that destination is hidden.
+
 ## Cost, acceptance and disable
 
 Four targets at five minutes produce 1,152 events/day. A 2-KiB serialized payload limit is approximately 2.25 MiB/day before the Event envelope and billing overhead. Measure actual `_BilledSize` in the selected workspace; existing ingestion pricing, retention and query charges apply. This is sizing, not a price quote.

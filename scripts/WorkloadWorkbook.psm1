@@ -398,7 +398,7 @@ HostSummary
         ($serviceRows -join ",`n") + @'
 
 ]
-| where StampId in~ ({Stamps}) and ResourceId in~ ({Resources}) and WorkspaceId in~ ({Workspaces})
+| where StampId in~ ({Stamps}) and ResourceId in~ ({Resources})
 | where '{FocusStamp}' == '*' or StampId =~ '{FocusStamp}';
 '@
     $serviceSources = foreach ($workspace in $workspaces) {
