@@ -122,4 +122,29 @@ Describe 'Opt-in recurring service checks' {
             $owner | Should -Not -BeExactly $first
         } finally { $sha.Dispose() }
     }
+    It 'creates only a missing scheduler folder without an invalid trailing-slash COM lookup' {
+        $s=Get-Content (Join-Path $root 'guest\Install-ServiceChecks.ps1') -Raw
+        $fragment=[regex]::Match($s,'(?s)\$scheduler = New-Object -ComObject.*?(?=\$action = New-ScheduledTaskAction)').Value
+        $fragment | Should -Not -BeNullOrEmpty
+        $taskPath='\AzureLocalWorkloadChecks\'
+        $script:createdFolders=@()
+        $script:existingFolders=@()
+        $script:schedulerRoot=[pscustomobject]@{}
+        $script:schedulerRoot|Add-Member ScriptMethod GetFolders {param($flags) $script:existingFolders}
+        $script:schedulerRoot|Add-Member ScriptMethod CreateFolder {param($name) $script:createdFolders+= $name}
+        $script:scheduler=[pscustomobject]@{}
+        $script:scheduler|Add-Member ScriptMethod Connect {}
+        $script:scheduler|Add-Member ScriptMethod GetFolder {
+            param($path)
+            if($path -cne '\'){throw 'Only the root COM lookup is valid in this fixture.'}
+            $script:schedulerRoot
+        }
+        Mock New-Object {$script:scheduler} -ParameterFilter {$ComObject -eq 'Schedule.Service'}
+        . ([scriptblock]::Create($fragment))
+        $script:createdFolders | Should -Be @('AzureLocalWorkloadChecks')
+        $script:createdFolders=@()
+        $script:existingFolders=@([pscustomobject]@{Name='AzureLocalWorkloadChecks'})
+        . ([scriptblock]::Create($fragment))
+        $script:createdFolders.Count | Should -Be 0
+    }
 }

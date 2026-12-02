@@ -105,10 +105,10 @@ $description = "AzureLocalWorkloadChecks:$($ProbeResourceId.ToLowerInvariant())"
 if ($existing -and $existing.Description -cne $description) { throw 'Refusing to overwrite an unowned task.' }
 $scheduler = New-Object -ComObject 'Schedule.Service'
 $scheduler.Connect()
-try { $null = $scheduler.GetFolder($taskPath) }
-catch [Runtime.InteropServices.COMException] {
-    if ($_.Exception.ErrorCode -ne -2147024894) { throw }
-    $null = $scheduler.GetFolder('\').CreateFolder('AzureLocalWorkloadChecks')
+$schedulerRoot = $scheduler.GetFolder('\')
+$folderName = $taskPath.Trim('\')
+if (!@($schedulerRoot.GetFolders(0) | Where-Object Name -eq $folderName).Count) {
+    $null = $schedulerRoot.CreateFolder($folderName)
 }
 $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
     -Argument "-NoLogo -NoProfile -NonInteractive -File `"$destinationRunner`" -ConfigurationPath `"$destinationConfig`""
