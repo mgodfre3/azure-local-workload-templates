@@ -13,6 +13,9 @@ Describe 'Offline native fleet Workbook' {
                 $Answer | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $path
                 $path
             }
+            function Get-Panel($Book, $Name) {
+                @($Book.items | Where-Object name -eq $Name)[0]
+            }
         }
 
         It 'retains distinct stamp identities, same-named machines and separate workspace scopes across subscriptions' {
@@ -25,8 +28,8 @@ Describe 'Offline native fleet Workbook' {
                 ($member.WorkspaceId -split '/')[2] | Should -Be ($member.StampId -split '/')[2]
             }
             $book = New-FleetWorkbook $config
-            $book.items.Count | Should -Be 5
-            $queries = @($book.items | Where-Object type -eq 3)
+            $book.items.Count | Should -Be 18
+            $queries = @($book.items | Where-Object { $_.type -eq 3 -and $_.content.queryType -eq 0 })
             foreach ($query in $queries) {
                 $query.content.query | Should -Not -Match '__[A-Z_]+__'
                 $query.content.query | Should -Match 'join kind=(leftouter|inner).*WorkspaceId, ResourceId'
@@ -43,7 +46,7 @@ Describe 'Offline native fleet Workbook' {
 
         It 'preserves expected missing destinations and treats missing, stale or future evidence as Unknown rather than healthy' {
             $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
-            $query = $book.items[3].content.query
+            $query = (Get-Panel $book 'resource-coverage').content.query
             $query | Should -Match 'join kind=leftouter Heartbeats on WorkspaceId, ResourceId'
             $query | Should -Match 'ago\(15m\)'
             $query | Should -Match 'Unknown: no Heartbeat'
@@ -54,13 +57,14 @@ Describe 'Offline native fleet Workbook' {
             $inventory | Should -Not -Match 'where WorkspaceId'
             $query | Should -Not -Match 'coalesce|Healthy|uptime|availabilityPercent'
             $query | Should -Match 'ServiceHealth="Unavailable: deployment-only checks"'
-            $book.items[2].content.query | Should -Match 'summarize Destinations=count\(\).*by StampId, Stamp, ResourceId'
+            (Get-Panel $book 'fleet-overview').content.query | Should -Match 'summarize Destinations=count\(\).*by StampId, Stamp, ResourceId'
             $book.items[0].content.json | Should -Match 'deployment-only|not recurring'
-            $book.items[4].content.query | Should -Match 'Deployment ingestion marker only'
-            $book.items[4].content.query | Should -Match 'union isfuzzy=true workspace\(".*"\)\.Event, workspace\(".*"\)\.Syslog'
-            $book.items[4].content.query | Should -Match "column_ifexists\('EventLevelName',''\)"
-            $book.items[4].content.query | Should -Match "column_ifexists\('SeverityLevel',''\)"
-            $book.items[4].content.query | Should -Match 'take 200'
+            $events = (Get-Panel $book 'resource-events').content.query
+            $events | Should -Match 'Deployment ingestion marker only'
+            $events | Should -Match 'union isfuzzy=true workspace\(".*"\)\.Event, workspace\(".*"\)\.Syslog'
+            $events | Should -Match "column_ifexists\('EventLevelName',''\)"
+            $events | Should -Match "column_ifexists\('SeverityLevel',''\)"
+            $events | Should -Match 'take 200'
         }
 
         It 'supports different destinations per workload and cannot silently add a destination outside the stamp scope' {
@@ -82,14 +86,15 @@ Describe 'Offline native fleet Workbook' {
                 if ($single) { $a.stamps = @($a.stamps[0]) }
                 $config = Read-WorkbookMembership (Write-WorkbookAnswer $a)
                 $book = New-FleetWorkbook $config
-                $query = $book.items[4].content.query
+                $query = (Get-Panel $book 'resource-events').content.query
                 foreach ($parameter in $book.items[1].content.parameters) {
                     $value = if ($parameter.name -eq 'TimeRange') { '>= ago(24h)' } else {
-                        ($parameter.value | ForEach-Object { "'$_'" }) -join ','
+                        if ($parameter['multiSelect']) { ($parameter.value | ForEach-Object { "'$_'" }) -join ',' } else { $parameter.value }
                     }
+
                     $query = $query.Replace("{$($parameter.name)}", $value)
                 }
-                $query | Should -Not -Match '\{(Stamps|Resources|Workspaces|TimeRange)\}'
+                $query | Should -Not -Match '\{(Stamps|Resources|Workspaces|TimeRange|FocusStamp|FocusResource)\}'
                 # union accepts named tables or parenthesized tabular expressions, not bare datatable.
                 $query | Should -Not -Match ',\s*datatable\s*\('
                 @([regex]::Matches($query, '\(datatable\(TimeGenerated:datetime, _ResourceId:string, Type:string\)\[\]\)')).Count |
@@ -97,6 +102,84 @@ Describe 'Offline native fleet Workbook' {
                 $legacy = $query.Replace('(datatable(TimeGenerated:datetime, _ResourceId:string, Type:string)[])',
                     'datatable(TimeGenerated:datetime, _ResourceId:string, Type:string)[]')
                 $legacy | Should -Match ',\s*datatable\s*\('
+            }
+        }
+
+        It 'preserves expected control-plane members and never substitutes successful provisioning for service health' {
+            $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
+            foreach ($name in @('health-tiles','stamp-tiles','status-details','platform-version','version-tiles')) {
+                $query = (Get-Panel $book $name).content.query
+                $query | Should -Not -Match '__[A-Z_]+__'
+                $query | Should -Match 'summarize Anchor=count\(\)'
+                $query | Should -Match 'mv-expand Expected limit 2000'
+                $query | Should -Match 'join kind=leftouter'
+                $query | Should -Match 'Kind == "Stamp" or ResourceId in~ \(\{Resources\}\)'
+                $query | Should -Match 'Status=iff\(ReportedFailure, "Failed", "Unknown"\)'
+                $query | Should -Not -Match 'datatable|workspace\(|ServiceHealth="Good"'
+            }
+            $query = (Get-Panel $book 'health-tiles').content.query
+            $expected = [regex]::Match($query, '(?m)^\| project Expected=dynamic\((.+)\)$').Groups[1].Value | ConvertFrom-Json
+            $expected.Count | Should -Be 5
+            @($expected | Where-Object Kind -eq 'Stamp').Count | Should -Be 2
+            @($expected | Where-Object Kind -eq 'Workload').Count | Should -Be 3
+            $query | Should -Match 'dynamic\(\["Workloads","Stamps","Overall health"\]\)'
+            $query | Should -Match 'RollupId=iff\(Title == "Stamps", StampId, ResourceId\)'
+            (Get-Panel $book 'telemetry-tiles').content.query | Should -Match 'Destinations == FreshDestinations'
+        }
+
+        It 'evaluates the emitted rollup precedence for failed, missing, warning, all-good and empty populations' {
+            $expression = Get-WorkbookRollup
+            $parts = $expression.Substring(5, $expression.Length - 6) -split ', '
+            foreach ($fixture in @(
+                @{Total=3;Failed=1;Unknown=2;Warning=0;Good=0;Expected='Failed'},
+                @{Total=3;Failed=0;Unknown=1;Warning=1;Good=1;Expected='Unknown'},
+                @{Total=3;Failed=0;Unknown=0;Warning=1;Good=2;Expected='Warning'},
+                @{Total=3;Failed=0;Unknown=0;Warning=0;Good=3;Expected='Good'},
+                @{Total=0;Failed=0;Unknown=0;Warning=0;Good=0;Expected='Unknown'},
+                @{Total=3;Failed=0;Unknown=0;Warning=0;Good=2;Expected='Unknown'}
+            )) {
+                $actual = $parts[-1].Trim('"')
+                for ($i=0; $i -lt $parts.Count-1; $i+=2) {
+                    $condition = $parts[$i] -replace '\bor\b', '-or' -replace '==', '-eq' -replace '>', '-gt'
+                    foreach ($key in @('Total','Failed','Unknown','Warning','Good')) {
+                        $condition = $condition -replace "\b$key\b", [string]$fixture[$key]
+                    }
+                    if (& ([scriptblock]::Create($condition))) { $actual=$parts[$i+1].Trim('"'); break }
+                }
+                $actual | Should -Be $fixture.Expected
+            }
+        }
+
+        It 'exports native tile drilldowns and uses exact resource identities in dependent details' {
+            $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
+            (Get-Panel $book 'health-tiles').content.exportedParameters[0].parameterName | Should -Be FocusKind
+            (Get-Panel $book 'stamp-tiles').content.exportedParameters[0].parameterName | Should -Be FocusStamp
+            (Get-Panel $book 'status-details').content.exportedParameters[0].parameterName | Should -Be FocusResource
+            foreach ($name in @('resource-events','resource-coverage')) {
+                $query = (Get-Panel $book $name).content.query
+                $query | Should -Match "StampId =~ '\{FocusStamp\}'"
+                $query | Should -Match "ResourceId =~ '\{FocusResource\}'"
+            }
+            $options = (Get-Panel $book 'health-tiles').content.tileSettings.rightContent.formatOptions.thresholdsGrid
+            @($options | Where-Object thresholdValue -eq 'Failed')[0].representation | Should -Be critical
+            @($options | Where-Object operator -eq 'Default')[0].representation | Should -Be unknown
+        }
+
+        It 'queries solution version and stamp hardware without passing off guest versions or metrics as stamp values' {
+            $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
+            $query = (Get-Panel $book 'platform-version').content.query
+            $query | Should -Match 'properties.currentVersion'
+            $query | Should -Match 'properties.reportedProperties.nodes'
+            $query | Should -Match 'MissingCores > 0'
+            $query | Should -Match 'MissingMemory > 0'
+            $query | Should -Not -Match 'properties.agentVersion|properties.osVersion|properties.reportedProperties.clusterVersion'
+            $metrics = @($book.items | Where-Object type -eq 10)
+            $metrics.Count | Should -Be 5
+            foreach ($item in $metrics) {
+                $item.content.resourceType | Should -Be 'microsoft.azurestackhci/clusters'
+                $item.content.resourceParameter | Should -Be MetricStamps
+                $item.content.metrics[0].splitBy | Should -Contain ClusterNodeName
+                $item.content.metrics[0].metric | Should -Not -Match 'VM |Virtual Processor Guest'
             }
         }
 

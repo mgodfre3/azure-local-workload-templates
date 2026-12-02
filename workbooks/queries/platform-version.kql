@@ -1,0 +1,25 @@
+__CONTROL_PLANE__
+| where Kind == "Stamp"
+| join kind=leftouter (
+    Resources
+    | where id in~ (__SUMMARY_IDS__)
+    | project StampId=tolower(substring(id, 0, indexof(tolower(id), "/updatesummaries/"))),
+        SolutionVersion=tostring(properties.currentVersion),
+        VersionLastUpdated=todatetime(properties.lastUpdated), VersionLastChecked=todatetime(properties.lastChecked)
+) on StampId
+| extend Nodes=iff(array_length(Nodes) > 0, Nodes, dynamic([{}]))
+| mv-expand Node=Nodes limit 2000
+| summarize ReportedNodes=countif(isnotempty(tostring(Node.name))),
+    Cores=sum(tolong(Node.coreCount)), MemoryGiB=sum(tolong(Node.memoryInGiB)),
+    MissingCores=countif(isnull(tolong(Node.coreCount))), MissingMemory=countif(isnull(tolong(Node.memoryInGiB)))
+    by Stamp, StampId, ResourceId, SolutionVersion, VersionLastUpdated, VersionLastChecked, ReportedAt, LastSync, QueryAsOf
+| extend PlatformVersion=iff(isempty(SolutionVersion), "Unknown: update summary absent/unreadable/not indexed", SolutionVersion),
+    PhysicalCores=iff(MissingCores > 0, "Unknown: incomplete node inventory", tostring(Cores)),
+    InstalledMemoryGiB=iff(MissingMemory > 0, "Unknown: incomplete node inventory", tostring(MemoryGiB)),
+    VersionSource="updateSummaries/default.properties.currentVersion (solution bundle, not guest OS)",
+    CapacitySource="clusters.properties.reportedProperties.nodes (reported inventory, not live utilization)",
+    VersionAge=iff(isnull(VersionLastChecked), "Unknown", tostring(now() - VersionLastChecked)),
+    InventoryAge=iff(isnull(ReportedAt), "Unknown", tostring(now() - ReportedAt))
+| where '{FocusStamp}' == '*' or StampId =~ '{FocusStamp}'
+| project Stamp, StampId, PlatformVersion, VersionLastUpdated, VersionLastChecked, VersionAge,
+    ReportedNodes, PhysicalCores, InstalledMemoryGiB, ReportedAt, InventoryAge, LastSync, QueryAsOf, VersionSource, CapacitySource
