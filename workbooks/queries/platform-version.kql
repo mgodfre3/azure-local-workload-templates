@@ -1,0 +1,14 @@
+__CONTROL_PLANE__
+| where Kind == "Stamp"
+| extend Nodes=iff(array_length(Nodes) > 0, Nodes, dynamic([{}]))
+| mv-expand Node=Nodes limit 2000
+| summarize ReportedNodes=countif(isnotempty(tostring(Node.name))),
+    Cores=sum(tolong(Node.coreCount)), MemoryGiB=sum(tolong(Node.memoryInGiB)),
+    MissingCores=countif(isnull(tolong(Node.coreCount))), MissingMemory=countif(isnull(tolong(Node.memoryInGiB)))
+    by Stamp, StampId, ResourceId, ReportedAt, LastSync, QueryAsOf
+| extend PhysicalCores=iff(MissingCores > 0, "Unknown: incomplete node inventory", tostring(Cores)),
+    InstalledMemoryGiB=iff(MissingMemory > 0, "Unknown: incomplete node inventory", tostring(MemoryGiB)),
+    CapacitySource="clusters.properties.reportedProperties.nodes (reported inventory, not live utilization)",
+    InventoryAge=iff(isnull(ReportedAt), "Unknown", tostring(now() - ReportedAt))
+| where '{FocusStamp}' == '*' or StampId =~ '{FocusStamp}'
+| project Stamp, StampId, ReportedNodes, PhysicalCores, InstalledMemoryGiB, ReportedAt, InventoryAge, LastSync, QueryAsOf, CapacitySource

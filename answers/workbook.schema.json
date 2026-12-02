@@ -1,0 +1,120 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Azure Local fleet Workbook answers (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "workbook", "stamps"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schemaVersion": { "const": 1 },
+    "workbook": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "displayName", "subscriptionId", "resourceGroup", "location"],
+      "properties": {
+        "id": { "$ref": "#/definitions/guid" },
+        "displayName": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$" },
+        "subscriptionId": { "$ref": "#/definitions/guid" },
+        "resourceGroup": { "type": "string", "pattern": "^(?!.*\\.$)[A-Za-z0-9_().-]{1,90}$" },
+        "location": { "type": "string", "pattern": "^[a-z][a-z0-9]+$" }
+      }
+    },
+    "heartbeatFreshnessMinutes": { "type": "integer", "minimum": 5, "maximum": 60, "default": 15 },
+    "hostSnapshotFreshnessMinutes": { "type": "integer", "minimum": 15, "maximum": 60, "default": 20 },
+    "serviceFreshnessMinutes": { "type": "integer", "minimum": 10, "maximum": 30, "default": 12 },
+    "metricPolicy": {
+      "type": "object", "additionalProperties": false,
+      "description": "Operator-selected guest utilization policy, not Microsoft defaults or SLA. Warning must be lower than critical.",
+      "required": ["cpuUsedPercent", "memoryUsedPercent", "diskUsedPercent"],
+      "properties": {
+        "cpuUsedPercent": { "$ref": "#/definitions/thresholds" },
+        "memoryUsedPercent": { "$ref": "#/definitions/thresholds" },
+        "diskUsedPercent": { "$ref": "#/definitions/thresholds" }
+      }
+    },
+    "stamps": {
+      "type": "array", "minItems": 1, "maxItems": 20,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["clusterResourceId", "label", "workspaceResourceIds"],
+        "oneOf": [
+          { "required": ["workloads"], "not": { "required": ["workloadAnswerFiles"] } },
+          { "required": ["workloadAnswerFiles"], "not": { "required": ["workloads"] } }
+        ],
+        "properties": {
+          "clusterResourceId": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.AzureStackHCI/clusters/[A-Za-z0-9_.-]+$" },
+          "label": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$" },
+          "workspaceResourceIds": {
+            "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true,
+            "items": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.OperationalInsights/workspaces/[A-Za-z0-9_.-]+$" }
+          },
+          "workloadAnswerFiles": {
+            "type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "hosts": {
+            "type": "array", "minItems": 1, "maxItems": 16,
+            "description": "Optional explicit expected Azure Local nodes and existing SDDC Event destinations. Membership is operator-attested; exporting enables no collection.",
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["resourceId", "nodeName", "workspaceResourceIds"],
+              "properties": {
+                "resourceId": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.HybridCompute/machines/[A-Za-z0-9_.-]+$" },
+                "nodeName": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,252}$" },
+                "workspaceResourceIds": {
+                  "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true,
+                  "items": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.OperationalInsights/workspaces/[A-Za-z0-9_.-]+$" }
+                }
+              }
+            }
+          },
+          "workloads": {
+            "type": "array", "minItems": 1, "maxItems": 100,
+            "items": {
+              "type": "object", "additionalProperties": false, "required": ["resourceId", "profile"],
+              "properties": {
+                "resourceId": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.HybridCompute/machines/[A-Za-z0-9_.-]+$" },
+                "profile": { "enum": ["fileServer", "iisServer", "sqlServer", "windowsApp", "webServer", "linuxApp"] },
+                "serviceCheck": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["checkId", "checkType", "probeResourceId", "workspaceResourceId"],
+                  "description": "Explicit existing peer-check route. Exporting the Workbook does not install or enable probes.",
+                  "properties": {
+                    "checkId": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$" },
+                    "checkType": { "enum": ["HttpContent", "SqlQuery", "SmbRead"] },
+                    "probeResourceId": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.HybridCompute/machines/[A-Za-z0-9_.-]+$" },
+                    "workspaceResourceId": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.OperationalInsights/workspaces/[A-Za-z0-9_.-]+$" }
+                  }
+                },
+                "requiredDiskInstances": {
+                  "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true,
+                  "description": "Optional expected individual logical disks/mounts. Missing members prevent green. Other reported disks are also assessed; aggregate total instances are excluded.",
+                  "items": { "type": "string", "minLength": 1, "maxLength": 260 }
+                },
+                "workspaceResourceIds": {
+                  "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true,
+                  "description": "Optional expected destinations for this workload; must be a subset of the stamp's workspace list. Defaults to all of the stamp's workspaces.",
+                  "items": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.OperationalInsights/workspaces/[A-Za-z0-9_.-]+$" }
+                },
+                "performanceWorkspaceResourceIds": {
+                  "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true,
+                  "description": "Optional existing Perf/VM Insights destinations, independently of expected Heartbeat/log destinations; must be a subset of the stamp workspace allowlist. Defaults to this workload's workspaceResourceIds.",
+                  "items": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.OperationalInsights/workspaces/[A-Za-z0-9_.-]+$" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "thresholds": {
+      "type": "object", "additionalProperties": false, "required": ["warning", "critical"],
+      "properties": {
+        "warning": { "type": "number", "minimum": 0, "maximum": 100 },
+        "critical": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "guid": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$" }
+  }
+}

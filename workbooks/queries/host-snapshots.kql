@@ -1,0 +1,98 @@
+__HOST_MEMBERSHIP__
+__HOST_STAMPS__
+let ExpectedNodes = Membership | distinct StampId, Stamp, ResourceId, NodeName;
+let Snapshots =
+__HOST_EVENT_SOURCES__
+| where TimeGenerated {TimeRange} and TimeGenerated >= ago(1d)
+| where WorkspaceId in~ ({Workspaces})
+| where EventLog =~ "Microsoft-Windows-SDDC-Management/Operational" and EventID in (3000, 3002)
+| join kind=inner Membership on WorkspaceId, ResourceId
+| summarize arg_max(TimeGenerated, EventData, RenderedDescription, WorkspaceId, ResourceId) by StampId, EventID
+| extend Xml=parse_xml(EventData), Payload=parse_json(RenderedDescription)
+| extend PayloadStampId=tolower(tostring(Xml.DataItem.UserData.EventData.ArmId)),
+    SnapshotTime=todatetime(Xml.DataItem["@time"]);
+let NodeSnapshots = Snapshots
+| where EventID == 3000
+| extend NodeSnapshotValid=PayloadStampId == StampId and gettype(Payload.m_servers) == "array" and array_length(Payload.m_servers) > 0
+| project StampId, NodeList=iff(NodeSnapshotValid, Payload.m_servers, dynamic([])),
+    NodeSnapshotValid, NodeSnapshotTime=SnapshotTime, NodeEventTime=TimeGenerated,
+    NodeWorkspaceId=WorkspaceId, NodeReporterId=ResourceId;
+let NodeValues = NodeSnapshots
+| mv-expand Node=NodeList
+| extend NodeName=tolower(tostring(Node.m_name))
+| summarize Occurrences=count(), take_any(Node) by StampId, NodeName
+| extend CpuPercent=todouble(Node.m_totalProcessorsUsedPercentage),
+    LogicalProcessors=todouble(Node.m_totalLogicalProcessors),
+    MemoryTotalBytes=todouble(Node.m_totalPhysicalMemoryInBytes),
+    MemoryUsedBytes=todouble(Node.m_usedPhysicalMemoryInBytes);
+let NodeStats = NodeValues
+| join kind=leftouter (ExpectedNodes | project StampId, NodeName, ExpectedNode=true) on StampId, NodeName
+| summarize SnapshotNodes=count(), DuplicateNodes=countif(Occurrences != 1),
+    UnexpectedNodes=countif(isnull(ExpectedNode) or isempty(NodeName)) by StampId;
+let NodeCoverage = ExpectedNodes
+| join kind=leftouter HostStamps on StampId
+| join kind=leftouter NodeValues on StampId, NodeName
+| join kind=leftouter NodeSnapshots on StampId
+| join kind=leftouter NodeStats on StampId
+| extend MembershipValid=NodeSnapshotValid and ExpectedNodes > 0 and SnapshotNodes == ExpectedNodes
+    and DuplicateNodes == 0 and UnexpectedNodes == 0,
+    Fresh=isnotnull(NodeSnapshotTime) and NodeSnapshotTime >= ago(__FRESHNESS__m) and NodeSnapshotTime <= now() + 2m
+| extend CpuValid=MembershipValid and Fresh and isnotnull(CpuPercent) and isfinite(CpuPercent)
+        and CpuPercent between (0.0 .. 100.0) and isnotnull(LogicalProcessors) and isfinite(LogicalProcessors)
+        and LogicalProcessors > 0 and floor(LogicalProcessors, 1.0) == LogicalProcessors,
+    MemoryValid=MembershipValid and Fresh and isnotnull(MemoryTotalBytes) and isfinite(MemoryTotalBytes)
+        and isnotnull(MemoryUsedBytes) and isfinite(MemoryUsedBytes)
+        and MemoryTotalBytes > 0 and MemoryUsedBytes >= 0 and MemoryUsedBytes <= MemoryTotalBytes
+| extend SnapshotIssue=case(isnull(NodeSnapshotTime), "Unknown: no valid snapshot timestamp",
+        NodeSnapshotTime > now() + 2m, "Unknown: future snapshot",
+        NodeSnapshotTime < ago(__FRESHNESS__m), "Unknown: stale snapshot",
+        not(MembershipValid), "Unknown: snapshot identity/node inventory mismatch",
+        ""),
+    NodeSampleAge=now() - NodeSnapshotTime
+| extend CpuCoverage=case(isnotempty(SnapshotIssue), SnapshotIssue, CpuValid, "Observed", "Unknown: missing/invalid CPU or weight"),
+    MemoryCoverage=case(isnotempty(SnapshotIssue), SnapshotIssue, MemoryValid, "Observed", "Unknown: missing/invalid memory");
+let VolumeSnapshots = Snapshots
+| where EventID == 3002
+| extend VolumeSnapshotValid=PayloadStampId == StampId and gettype(Payload.VolumeList) == "array" and array_length(Payload.VolumeList) > 0
+| project StampId, VolumeList=iff(VolumeSnapshotValid, Payload.VolumeList, dynamic([])),
+    VolumeSnapshotValid, VolumeSnapshotTime=SnapshotTime, VolumeEventTime=TimeGenerated,
+    VolumeWorkspaceId=WorkspaceId, VolumeReporterId=ResourceId;
+let VolumeValues = VolumeSnapshots
+| mv-expand Volume=VolumeList
+| extend VolumeId=tolower(tostring(Volume.m_Id))
+| summarize Occurrences=count(), take_any(Volume) by StampId, VolumeId
+| extend VolumeName=tostring(Volume.m_Label), FileSystem=tostring(Volume.m_FileSystem),
+    TotalBytes=todouble(Volume.m_Size), UsedBytes=todouble(Volume.m_SizeUsed);
+let VolumeCoverage = VolumeValues
+| join kind=leftouter VolumeSnapshots on StampId
+| extend VolumeValid=VolumeSnapshotValid and isnotempty(VolumeId) and Occurrences == 1
+        and isnotnull(TotalBytes) and isfinite(TotalBytes) and isnotnull(UsedBytes) and isfinite(UsedBytes)
+        and TotalBytes > 0 and UsedBytes >= 0 and UsedBytes <= TotalBytes,
+    Fresh=isnotnull(VolumeSnapshotTime) and VolumeSnapshotTime >= ago(__FRESHNESS__m) and VolumeSnapshotTime <= now() + 2m
+| extend StorageCoverage=case(not(VolumeValid), "Unknown: invalid/duplicate volume entry",
+        isnull(VolumeSnapshotTime), "Unknown: missing snapshot timestamp",
+        VolumeSnapshotTime > now() + 2m, "Unknown: future snapshot",
+        not(Fresh), "Unknown: stale snapshot", "Observed"),
+    VolumeSampleAge=now() - VolumeSnapshotTime;
+let ComputeSummary = NodeCoverage
+| summarize CpuNodes=countif(CpuValid), MemoryNodes=countif(MemoryValid),
+    WeightedCpu=sumif(CpuPercent * LogicalProcessors, CpuValid), CpuWeight=sumif(LogicalProcessors, CpuValid),
+    MemoryTotalBytes=sumif(MemoryTotalBytes, MemoryValid), MemoryUsedBytes=sumif(MemoryUsedBytes, MemoryValid) by StampId;
+let VolumeSummary = VolumeCoverage
+| summarize ReportedVolumes=count(), ValidVolumes=countif(VolumeValid and Fresh),
+    VolumeTotalBytes=sumif(TotalBytes, VolumeValid and Fresh), VolumeUsedBytes=sumif(UsedBytes, VolumeValid and Fresh) by StampId;
+let HostSummary = HostStamps
+| extend HostFreshnessMinutes=__FRESHNESS__
+| join kind=leftouter ComputeSummary on StampId
+| join kind=leftouter NodeSnapshots on StampId
+| join kind=leftouter VolumeSummary on StampId
+| join kind=leftouter VolumeSnapshots on StampId
+| extend CpuComplete=ExpectedNodes > 0 and CpuNodes == ExpectedNodes and CpuWeight > 0,
+    MemoryComplete=ExpectedNodes > 0 and MemoryNodes == ExpectedNodes,
+    StorageComplete=VolumeSnapshotValid and ReportedVolumes > 0 and ValidVolumes == ReportedVolumes
+| extend HostCpuPercent=iff(CpuComplete, WeightedCpu / CpuWeight, real(null)),
+    MemoryTotalGiB=iff(MemoryComplete, MemoryTotalBytes / 1073741824.0, real(null)),
+    MemoryUsedGiB=iff(MemoryComplete, MemoryUsedBytes / 1073741824.0, real(null)),
+    VolumeTotalTiB=iff(StorageComplete, VolumeTotalBytes / 1099511627776.0, real(null)),
+    VolumeUsedTiB=iff(StorageComplete, VolumeUsedBytes / 1099511627776.0, real(null));
+__RESULT__

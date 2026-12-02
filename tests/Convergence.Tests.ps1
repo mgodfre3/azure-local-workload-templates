@@ -322,6 +322,23 @@ Describe 'Opt-in fleet convergence' {
             Invoke-FleetConvergence $a $resolved '/deployment' $body 120
             ($script:sequence -join ',') | Should -Be 'wait,prepare,services,wait,peers,monitoring'
         }
+        It 'rechecks inherited collection after VM creation before enabling optional billable guest Perf' {
+            $a = New-FleetFixture
+            $a.monitoring = @{guestPerformance=@{enabled=$true}}
+            $resolved = New-ResolvedFixture $a
+            Mock Wait-ArmResource {}
+            Mock Invoke-FleetWindowsPreparation {}
+            Mock Assert-NoInheritedPerformanceCollection { throw 'Inherited performance route appeared after creation' }
+            Mock Invoke-ArmRequest {}
+            $body = @{properties=@{parameters=@{}}}
+            { Invoke-FleetConvergence $a $resolved '/deployment' $body 120 } | Should -Throw '*Inherited performance route*'
+            Should -Invoke Assert-NoInheritedPerformanceCollection -Times 1 -ParameterFilter {
+                $MachineId -like '*/providers/Microsoft.HybridCompute/machines/*' -and
+                $OwnedCollectionId -like '*/providers/Microsoft.Insights/dataCollectionRules/*-collection'
+            }
+            Should -Invoke Invoke-ArmRequest -Times 0
+        }
+
         It 'requires distinct actual Linux identities before service or monitoring convergence' {
             $identities = @{}
             { Assert-FleetLinuxIdentity @{machineIdentitySha256='a' * 64} $identities } | Should -Not -Throw

@@ -1,0 +1,13 @@
+__MEMBERSHIP__
+let Logs =
+__LOG_SOURCES__
+| where TimeGenerated {TimeRange}
+| where WorkspaceId in~ ({Workspaces})
+| where ResourceId in (Membership | project ResourceId);
+Membership
+| join kind=inner Logs on WorkspaceId, ResourceId
+| extend Evidence=iff(Message matches regex @"\bWorkloadFleet-[a-f0-9]{32}\b",
+    "Deployment ingestion marker only", "OS warning/error log (not a synthetic service check)")
+| project TimeGenerated, Stamp, StampId, ResourceId, Profile, WorkspaceId, LogTable, Severity, Evidence, Message
+| order by TimeGenerated desc
+| take 200

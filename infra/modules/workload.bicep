@@ -11,6 +11,12 @@ param deploymentSet string
 param runId string
 param configureServices bool = true
 param deployMonitoring bool = true
+param guestPerformanceEnabled bool = false
+@allowed([
+  60
+  300
+])
+param performanceSampleSeconds int = 60
 
 var isLinux = workload.isLinux
 var ownership = union(workload.tags, {
@@ -162,6 +168,8 @@ module monitoring 'monitoring.bicep' = if (deployMonitoring) {
     machineName: machine.name
     workspaceId: workspaceId
     isLinux: isLinux
+    guestPerformanceEnabled: guestPerformanceEnabled
+    performanceSampleSeconds: performanceSampleSeconds
     tags: ownership
   }
   dependsOn: [

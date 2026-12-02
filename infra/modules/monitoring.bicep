@@ -4,6 +4,33 @@ param machineName string
 param workspaceId string
 param isLinux bool
 param tags object
+param guestPerformanceEnabled bool = false
+@allowed([
+  60
+  300
+])
+param performanceSampleSeconds int = 60
+
+var guestPerformance = guestPerformanceEnabled ? {
+  performanceCounters: [
+    {
+      name: 'guestPerformance'
+      streams: [
+        'Microsoft-Perf'
+      ]
+      samplingFrequencyInSeconds: performanceSampleSeconds
+      counterSpecifiers: isLinux ? [
+        'Processor(_Total)\\% Processor Time'
+        'Memory\\Available MBytes Memory'
+        'Logical Disk(*)\\% Free Space'
+      ] : [
+        '\\Processor(_Total)\\% Processor Time'
+        '\\Memory\\Available MBytes'
+        '\\LogicalDisk(*)\\% Free Space'
+      ]
+    }
+  ]
+} : {}
 
 resource machine 'Microsoft.HybridCompute/machines@2024-07-10' existing = {
   name: machineName
@@ -29,7 +56,7 @@ resource collection 'Microsoft.Insights/dataCollectionRules@2023-03-11' = {
   kind: isLinux ? 'Linux' : 'Windows'
   tags: tags
   properties: {
-    dataSources: isLinux ? {
+    dataSources: union(isLinux ? {
       syslog: [
         {
           name: 'operatingSystem'
@@ -65,7 +92,7 @@ resource collection 'Microsoft.Insights/dataCollectionRules@2023-03-11' = {
           ]
         }
       ]
-    }
+    }, guestPerformance)
     destinations: {
       logAnalytics: [
         {
@@ -74,7 +101,7 @@ resource collection 'Microsoft.Insights/dataCollectionRules@2023-03-11' = {
         }
       ]
     }
-    dataFlows: [
+    dataFlows: concat([
       {
         streams: [
           isLinux ? 'Microsoft-Syslog' : 'Microsoft-Event'
@@ -83,7 +110,16 @@ resource collection 'Microsoft.Insights/dataCollectionRules@2023-03-11' = {
           'defaultWorkspace'
         ]
       }
-    ]
+    ], guestPerformanceEnabled ? [
+      {
+        streams: [
+          'Microsoft-Perf'
+        ]
+        destinations: [
+          'defaultWorkspace'
+        ]
+      }
+    ] : [])
   }
 }
 

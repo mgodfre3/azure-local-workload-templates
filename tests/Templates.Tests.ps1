@@ -118,6 +118,25 @@ Describe 'Compiled ARM deployment contract' {
         $sources = $rule.properties.dataSources | ConvertTo-Json -Depth 20
         $sources | Should -Match 'Microsoft-Event'
         $sources | Should -Not -Match 'Microsoft-WindowsEvent'
-        $rule.properties.dataFlows[0].streams[0] | Should -Be "[if(parameters('isLinux'), 'Microsoft-Syslog', 'Microsoft-Event')]"
+        $rule.properties.dataFlows | Should -Match "if\(parameters\('isLinux'\), 'Microsoft-Syslog', 'Microsoft-Event'\)"
+    }
+
+    It 'preserves logs-only defaults and threads an OS-specific explicit Perf opt-in to the same owned destination' {
+        foreach ($scope in @($template, $workload, $monitoring)) {
+            $scope.parameters.guestPerformanceEnabled.defaultValue | Should -BeFalse
+            $scope.parameters.performanceSampleSeconds.defaultValue | Should -Be 60
+            ($scope.parameters.performanceSampleSeconds.allowedValues -join ',') | Should -Be '60,300'
+        }
+        $nested = @($workload.resources | Where-Object type -EQ 'Microsoft.Resources/deployments')[0]
+        $nested.properties.parameters.guestPerformanceEnabled.value | Should -Be "[parameters('guestPerformanceEnabled')]"
+        $nested.properties.parameters.performanceSampleSeconds.value | Should -Be "[parameters('performanceSampleSeconds')]"
+        $monitoring.variables.guestPerformance | Should -Match "^\[if\(parameters\('guestPerformanceEnabled'\)"
+        $monitoring.variables.guestPerformance | Should -Match 'Processor\(_Total\).*Available MBytes Memory.*Logical Disk'
+        $monitoring.variables.guestPerformance | Should -Match 'LogicalDisk'
+        $monitoring.variables.guestPerformance | Should -Not -Match 'Microsoft-InsightsMetrics|azureMonitorMetrics'
+        $rule = @($monitoring.resources | Where-Object type -EQ 'Microsoft.Insights/dataCollectionRules')[0]
+        $rule.properties.dataSources | Should -Match "variables\('guestPerformance'\)"
+        $rule.properties.dataFlows | Should -Match "if\(parameters\('guestPerformanceEnabled'\)"
+        $rule.properties.dataFlows | Should -Match "Microsoft-Perf.*defaultWorkspace"
     }
 }

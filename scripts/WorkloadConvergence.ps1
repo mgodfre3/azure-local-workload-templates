@@ -230,6 +230,12 @@ function Invoke-FleetConvergence {
     $Body.properties.parameters.configureServices = @{ value = $true }
     $Body.properties.parameters.deployMonitoring = @{ value = $true }
     do {
+        if ((Get-GuestPerformanceSettings $Answers).enabled) {
+            $group = "/subscriptions/$($Answers.subscriptionId)/resourceGroups/$($Answers.resourceGroup)"
+            foreach ($workload in $Resolved) {
+                Assert-NoInheritedPerformanceCollection "$group/providers/Microsoft.HybridCompute/machines/$($workload.name)" "$group/providers/Microsoft.Insights/dataCollectionRules/$($workload.name)-collection"
+            }
+        }
         $Body.properties.parameters.runId = @{ value = [guid]::NewGuid().ToString() }
         $null = Invoke-ArmRequest -Method PUT -Path "${DeploymentId}?api-version=2022-09-01" -Body $Body
         try {

@@ -14,6 +14,12 @@ param deploymentSet string
 param runId string
 param configureServices bool = true
 param deployMonitoring bool = true
+param guestPerformanceEnabled bool = false
+@allowed([
+  60
+  300
+])
+param performanceSampleSeconds int = 60
 
 module workload 'modules/workload.bicep' = [for item in workloads: {
   name: '${deploymentSet}-${item.name}'
@@ -30,6 +36,8 @@ module workload 'modules/workload.bicep' = [for item in workloads: {
     runId: runId
     configureServices: configureServices
     deployMonitoring: deployMonitoring
+    guestPerformanceEnabled: guestPerformanceEnabled
+    performanceSampleSeconds: performanceSampleSeconds
   }
 }]
 

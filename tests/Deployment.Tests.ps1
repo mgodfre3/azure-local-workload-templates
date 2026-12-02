@@ -77,6 +77,53 @@ Describe 'Answer contract and pure validation' {
             Should -Invoke Invoke-AzJson -Times 0
         }
 
+        It 'keeps guest performance opt-in explicit, bounded and visible in the offline cost preview' {
+            $a = New-Answers
+            $path = Join-Path $TestDrive 'guest-perf.json'
+            Write-Answers $a $path
+            (Get-GuestPerformanceSettings (Read-WorkloadAnswers $path)).enabled | Should -BeFalse
+            $a.monitoring = @{guestPerformance=@{enabled=$true;samplingFrequencyInSeconds=300}}
+            Write-Answers $a $path
+            $read = Read-WorkloadAnswers $path
+            (Get-GuestPerformanceSettings $read).sampleSeconds | Should -Be 300
+            $hash = Get-ConfigurationHash $a $a.workloads[0] '/image'
+            $a.monitoring.guestPerformance.enabled = $false
+            (Get-ConfigurationHash $a $a.workloads[0] '/image') | Should -Be $hash
+            $a.monitoring.guestPerformance.enabled = $true
+            $output = (Start-WorkloadDeployment $path -Mode Validate) -join "`n"
+            $output | Should -Match 'Guest performance OPT-IN.*300s'
+            $output | Should -Match 'ingestion, retention and query charges'
+            $a.monitoring.guestPerformance.samplingFrequencyInSeconds = 5
+            Write-Answers $a $path
+            { Read-WorkloadAnswers $path } | Should -Throw '*schema*'
+        }
+
+        It 'rejects inherited performance routes without altering any DCR and propagates denied collection reads' {
+            Mock Get-ArmCollection { @(@{properties=@{dataCollectionRuleId='/inherited'}}) }
+            Mock Get-ArmResource { @{properties=@{dataSources=@{syslog=@(@{})};dataFlows=@()}} }
+            { Assert-NoInheritedPerformanceCollection '/machine' '/owned' } | Should -Not -Throw
+            foreach ($sources in @(
+                @{performanceCounters=@(@{streams=@('Microsoft-Perf')})},
+                @{extensions=@(@{extensionName='VMSinsights'})}
+            )) {
+                $script:inheritedSources = $sources
+                Mock Get-ArmResource { @{properties=@{dataSources=$script:inheritedSources;dataFlows=@()}} }
+                { Assert-NoInheritedPerformanceCollection '/machine' '/owned' } | Should -Throw '*Inherited performance*'
+            }
+            Mock Get-ArmResource { @{properties=@{dataSources=@{extensions=@()};dataFlows=@(@{streams=@('Microsoft-InsightsMetrics')})}} }
+            { Assert-NoInheritedPerformanceCollection '/machine' '/owned' } | Should -Throw '*Inherited performance*'
+            Mock Get-ArmCollection { throw '403 denied' }
+            { Assert-NoInheritedPerformanceCollection '/machine' '/owned' } | Should -Throw '*403 denied*'
+        }
+
+        It 'allows reusing its owned performance DCR but checks every independently managed association' {
+            Mock Get-ArmCollection { @(@{properties=@{dataCollectionRuleId='/OWNED'}},@{properties=@{dataCollectionRuleId='/inherited'}}) }
+            Mock Get-ArmResource { @{properties=@{dataSources=@{syslog=@(@{})};dataFlows=@()}} }
+            { Assert-NoInheritedPerformanceCollection '/machine' '/owned' } | Should -Not -Throw
+            Should -Invoke Get-ArmResource -Times 1 -ParameterFilter { $Id -eq '/inherited' }
+            Should -Invoke Get-ArmResource -Times 0 -ParameterFilter { $Id -ieq '/owned' }
+        }
+
         It 'limits inherited firewall preparation to explicitly selected Windows service profiles' {
             $a = New-Answers
             $a.workloads[0].windowsPreparation = @{ scopeInheritedFirewall = $true }

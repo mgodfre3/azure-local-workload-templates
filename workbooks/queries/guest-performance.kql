@@ -1,0 +1,31 @@
+__MEMBERSHIP__
+let Samples =
+__PERF_SOURCES__
+| where TimeGenerated {TimeRange}
+| where WorkspaceId in~ ({Workspaces})
+| where ResourceId in (Membership | project ResourceId)
+| extend Metric=case(
+    ObjectName in~ ("Processor", "Processor Information") and CounterName =~ "% Processor Time" and InstanceName in~ ("_Total", "total"), "CPU",
+    ObjectName =~ "Memory" and CounterName in~ ("Available MBytes", "Available MBytes Memory", "Available Bytes"), "Available memory",
+    ObjectName in~ ("LogicalDisk", "Logical Disk") and CounterName =~ "% Free Space", "Disk free",
+    "")
+| where isnotempty(Metric)
+| extend CounterValue=iff(Metric == "Available memory" and CounterName =~ "Available Bytes", CounterValue / 1048576.0, CounterValue)
+| summarize arg_max(TimeGenerated, CounterValue, ObjectName, CounterName) by WorkspaceId, ResourceId, Metric, InstanceName;
+Membership
+| extend Metric=dynamic(["CPU","Available memory","Disk free"])
+| mv-expand Metric to typeof(string)
+| join kind=leftouter Samples on WorkspaceId, ResourceId, Metric
+| where '{FocusStamp}' == '*' or StampId =~ '{FocusStamp}'
+| where '{FocusResource}' == '*' or ResourceId =~ '{FocusResource}'
+| extend Coverage=case(
+    WorkspaceId !in~ ({Workspaces}), "Unknown: destination not selected",
+    isnull(TimeGenerated), "Unknown: no matching Perf sample; review collection/access",
+    TimeGenerated > now() + 2m, "Unknown: future sample",
+    TimeGenerated < ago(__FRESHNESS__m), "Unknown: stale sample",
+    isnull(CounterValue), "Unknown: missing value",
+    "Observed (not service health)"),
+    Unit=iff(Metric == "Available memory", "MiB", "%"),
+    SampleAge=now() - TimeGenerated
+| project Stamp, StampId, ResourceId, Profile, WorkspaceId, Metric, InstanceName, CounterValue, Unit, TimeGenerated, SampleAge, Coverage, ObjectName, CounterName
+| order by Stamp asc, ResourceId asc, WorkspaceId asc, Metric asc, InstanceName asc

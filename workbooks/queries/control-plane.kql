@@ -1,0 +1,25 @@
+Resources
+| where id in~ (__ALL_IDS__)
+| summarize Anchor=count()
+| project Expected=dynamic(__EXPECTED__)
+| mv-expand Expected limit 2000
+| project StampId=tostring(Expected.StampId), Stamp=tostring(Expected.Stamp), ResourceId=tostring(Expected.ResourceId), Profile=tostring(Expected.Profile), Kind=tostring(Expected.Kind)
+| where StampId in~ ({Stamps})
+| where Kind == "Stamp" or ResourceId in~ ({Resources})
+| join kind=leftouter (
+    Resources
+    | where id in~ (__ALL_IDS__)
+    | project ResourceId=tolower(id), ObservedId=id, Provisioning=tostring(properties.provisioningState),
+        Connectivity=tostring(properties.status), ClusterConnectivity=tostring(properties.connectivityStatus),
+        ReportedAt=todatetime(properties.reportedProperties.lastUpdated),
+        LastSync=todatetime(properties.lastSyncTimestamp), Nodes=properties.reportedProperties.nodes
+) on ResourceId
+| extend ReportedFailure=Provisioning in~ ("Failed", "Canceled") or Connectivity in~ ("Disconnected", "Error") or ClusterConnectivity =~ "Disconnected"
+| extend Status=iff(ReportedFailure, "Failed", "Unknown"),
+    ServiceHealth="Unknown: recurring service checks not configured",
+    HealthReason=case(isempty(ObservedId), "Unknown: resource absent, unreadable or not indexed",
+        ReportedFailure, "Reported control-plane failure; not a service-test result",
+        "Unknown: provisioning/connectivity alone do not verify infrastructure or service health"),
+    Source="Azure Resource Graph (eventually consistent control-plane state)",
+    QueryAsOf=now()
+__RESULT__
