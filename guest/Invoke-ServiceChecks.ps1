@@ -195,6 +195,8 @@ function Invoke-ServiceCheckCycle {
             $arguments = "-NoLogo -NoProfile -NonInteractive -File `"$RunnerPath`" -Mode Worker -ConfigurationPath `"$ConfigPath`" -CheckId $($target.checkId)"
             $child = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $arguments -PassThru -WindowStyle Hidden `
                 -RedirectStandardOutput $output -RedirectStandardError $errorOutput
+            # Windows PowerShell otherwise loses ExitCode after a fast child exits.
+            $null = $child.Handle
             if (!$child.WaitForExit(20000)) {
                 Stop-Process -Id $child.Id -Force -ErrorAction Stop
                 $result = @{status='Unknown';reason='ProbeTimeout'}

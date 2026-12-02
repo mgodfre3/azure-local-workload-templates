@@ -80,7 +80,10 @@ Describe 'Opt-in recurring service checks' {
         Mock Start-Process {
             '{"status":"Pass","reason":"Verified"}'|Set-Content $RedirectStandardOutput
             ''|Set-Content $RedirectStandardError
-            $p=[pscustomobject]@{Id=987654;HasExited=$true;ExitCode=0}
+            $script:workerHandleCached=$false
+            $p=[pscustomobject]@{Id=987654;HasExited=$true}
+            $p|Add-Member ScriptProperty Handle {$script:workerHandleCached=$true;[IntPtr]1}
+            $p|Add-Member ScriptProperty ExitCode {if($script:workerHandleCached){0}else{$null}}
             $p|Add-Member ScriptMethod WaitForExit {param($timeout) $true}
             $p|Add-Member ScriptMethod Dispose {}
             $p
