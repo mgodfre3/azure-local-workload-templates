@@ -42,7 +42,7 @@ Describe 'Offline native fleet Workbook' {
                 ($member.WorkspaceId -split '/')[2] | Should -Be ($member.StampId -split '/')[2]
             }
             $book = New-FleetWorkbook $config
-            $book.items.Count | Should -Be 11
+            $book.items.Count | Should -Be 13
             $queries = @(Get-WorkbookItems $book | Where-Object { $_.type -eq 3 -and $_.content.queryType -eq 0 -and $_.name -notlike 'host-*' })
             foreach ($query in $queries) {
                 $query.content.query | Should -Not -Match '__[A-Z_]+__'
@@ -72,7 +72,7 @@ Describe 'Offline native fleet Workbook' {
             $query | Should -Not -Match 'coalesce|Healthy|uptime|availabilityPercent'
             $query | Should -Match 'ServiceHealth="Unavailable: deployment-only checks"'
             (Get-Panel $book 'fleet-overview').content.query | Should -Match 'summarize Destinations=count\(\).*by StampId, Stamp, ResourceId'
-            $book.items[0].content.json | Should -Match 'deployment-only|not recurring'
+            $book.items[0].content.json | Should -Match 'Application services: unassessed'
             $events = (Get-Panel $book 'resource-events').content.query
             $events | Should -Match 'Deployment ingestion marker only'
             $events | Should -Match 'union isfuzzy=true workspace\(".*"\)\.Event, workspace\(".*"\)\.Syslog'
@@ -156,8 +156,8 @@ Describe 'Offline native fleet Workbook' {
             $expected.Count | Should -Be 5
             @($expected | Where-Object Kind -eq 'Stamp').Count | Should -Be 2
             @($expected | Where-Object Kind -eq 'Workload').Count | Should -Be 3
-            $query | Should -Match 'dynamic\(\["Workloads","Operations"\]\)'
-            $query | Should -Match 'StampRollups = OperationalRows'
+            $query | Should -Match 'dynamic\(\["Workloads","Assessed members"\]\)'
+            $query | Should -Match 'StampRollups = AssessedRows'
             $query | Should -Match 'arg\(""\)\.Resources'
             $query | Should -Match 'Provisioning =~ "Succeeded" and Connectivity =~ "Connected"'
             $query | Should -Match 'Destinations > 0 and FreshDestinations == Destinations'
@@ -204,28 +204,29 @@ Describe 'Offline native fleet Workbook' {
                 $query | Should -Match "StampId =~ '\{FocusStamp\}'"
                 $query | Should -Match "ResourceId =~ '\{FocusResource\}'"
             }
-            $options = (Get-Panel $book 'health-tiles').content.graphSettings.bottomContent.formatOptions.thresholdsGrid
+            $options = (Get-Panel $book 'health-tiles').content.tileSettings.rightContent.formatOptions.thresholdsGrid
             @($options | Where-Object thresholdValue -eq 'Failed')[0].representation | Should -Be critical
             @($options | Where-Object operator -eq 'Default')[0].representation | Should -Be unknown
         }
 
         It 'uses compact schema-supported spacing and semantic colors alongside icons and readable status text' {
             $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
-            foreach ($name in @('health-tiles','stamp-tiles','telemetry-tiles')) {
+            foreach ($name in @('health-tiles','stamp-tiles','telemetry-tiles','workload-cards')) {
                 $item = Get-Panel $book $name
                 $item.styleSettings.padding | Should -Be '4px'
-                $item.content.visualization | Should -Be graph
-                $settings = $item.content.graphSettings
-                $settings.type | Should -Be 2
-                $settings.bottomContent.formatOptions.thresholdsOptions | Should -Be icons
-                $settings.colorSettings.type | Should -Be 3
-                $rules = $settings.colorSettings.thresholdsGrid
+                $item.content.visualization | Should -Be tiles
+                $settings = $item.content.tileSettings
+                $settings.showBorder | Should -BeTrue
+                $settings.rightContent.formatOptions.thresholdsOptions | Should -Be icons
+                $settings.secondaryContent.formatOptions.thresholdsOptions | Should -Be colors
+                $rules = $settings.secondaryContent.formatOptions.thresholdsGrid
                 ($rules.representation -join ',') | Should -Be 'green,red,yellow,gray'
                 ($rules.text -join ',') | Should -Be 'Good,Failed,Warning,Unknown'
             }
             (Get-Panel $book 'version-tiles').customWidth | Should -Be '50'
             (Get-Panel $book 'host-overview').content.tileSettings.leftContent.columnMatch | Should -Be Value
             ($book | ConvertTo-Json -Depth 50) | Should -Not -Match '<style|font-family|background-color'
+            ($book | ConvertTo-Json -Depth 50) | Should -Not -Match 'graphSettings|hivesMargin|"visualization":\s*"graph"'
         }
 
         It 'keeps verbose evidence selection-driven and renders explicit health fields for both resource kinds' {
@@ -262,11 +263,93 @@ Describe 'Offline native fleet Workbook' {
                 $panel.content.query | Should -Not -Match 'coalesce|fill|summarize.*Percent|gauge'
                 $panel.content.noDataMessage | Should -Match '^Unknown'
             }
-            $settings = (Get-Panel $book 'version-tiles').content.graphSettings
-            $settings.colorSettings.nodeColorField | Should -Be UpdateReadiness
-            @($settings.colorSettings.thresholdsGrid | Where-Object thresholdValue -eq Failure)[0].representation | Should -Be red
-            $settings.bottomContent.columnMatch | Should -Be HealthCheckDate
-            ($settings.colorSettings | ConvertTo-Json -Depth 8) | Should -Not -Match 'green'
+            $settings = (Get-Panel $book 'version-tiles').content.tileSettings
+            $settings.secondaryContent.columnMatch | Should -Be UpdateReadiness
+            @($settings.secondaryContent.formatOptions.thresholdsGrid | Where-Object thresholdValue -eq Failure)[0].representation | Should -Be red
+            $settings.subtitleContent.columnMatch | Should -Be HealthCheckDate
+            ($settings.secondaryContent | ConvertTo-Json -Depth 8) | Should -Not -Match 'green'
+        }
+
+        It 'validates configurable utilization policy and explicit individual-disk expectations without changing ingestion membership' {
+            $a = New-WorkbookAnswer
+            $a.metricPolicy = @{cpuUsedPercent=@{warning=70.5;critical=90};memoryUsedPercent=@{warning=80;critical=95};diskUsedPercent=@{warning=75;critical=90}}
+            $a.stamps[0].workloads[0].requiredDiskInstances = @('C:','E:')
+            $config = Read-WorkbookMembership (Write-WorkbookAnswer $a)
+            $config.disks.InstanceName | Should -Contain 'c:'
+            $config.members.Count | Should -Be 3
+            $book = New-FleetWorkbook $config
+            $query = (Get-Panel $book 'workload-metric-details').content.query
+            $query | Should -Match 'Metric == "CPU", real\(70.5\)'
+            $query | Should -Match 'RequiredDisks = datatable'
+            $a.metricPolicy.cpuUsedPercent.warning = 90
+            { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*warning must be lower*'
+            $a.metricPolicy.cpuUsedPercent.warning = 70
+            $a.stamps[0].workloads[0].requiredDiskInstances = @('_Total')
+            { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*individual logical disks*'
+            $a.stamps[0].workloads[0].requiredDiskInstances = @('C:','c:')
+            { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*distinct individual*'
+        }
+
+        It 'seeds every selected workload card and directly opens exact selected-resource policy and state details' {
+            $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
+            $card = Get-Panel $book 'workload-cards'
+            $card.content.visualization | Should -Be tiles
+            $card.content.query | Should -Match 'AssessedRows\s*\| where Kind == "Workload"'
+            $card.content.query | Should -Match 'join kind=leftouter MetricRollup on ResourceId'
+            $card.content.query | Should -Match 'svc unassessed'
+            $card.content.query | Should -Not -Match "ResourceId =~ '\{FocusResource\}'"
+            foreach ($binding in @(@('ResourceId','FocusResource'),@('StampId','FocusStamp'),@('Focus','FocusKind'),@('ShowDetails','ShowDetails'))) {
+                @($card.content.exportedParameters | Where-Object { $_.fieldName -eq $binding[0] -and $_.parameterName -eq $binding[1] }).Count | Should -Be 1
+            }
+            $group = Get-Panel $book 'selected-workload'
+            $group.conditionalVisibility.parameterName | Should -Be FocusResource
+            $group.conditionalVisibility.comparison | Should -Be isNotEqualTo
+            $group.conditionalVisibility.value | Should -Be '*'
+            foreach ($name in @('workload-metric-details','workload-state-details')) {
+                (Get-Panel $book $name).content.query | Should -Match "ResourceId =~ '\{FocusResource\}'"
+            }
+        }
+
+        It 'assesses latest individual guest measurements, preserves missing disks, and never derives physical memory from commit percentage or available bytes alone' {
+            $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
+            $q = (Get-Panel $book 'workload-metric-details').content.query
+            $q | Should -Not -Match '__[A-Z_]+__|Committed Bytes|CounterValue=0'
+            $q | Should -Match 'CounterName =~ "% Used Memory"'
+            $q | Should -Match 'memorySizeMB'
+            $q | Should -Match 'FreeSpacePercentage'
+            $q | Should -Match 'vm.azm.ms/mountId'
+            $q | Should -Match 'isfinite\(MemoryTotalMiB\) and MemoryTotalMiB > 0'
+            $q | Should -Match 'isnull\(CounterValue\) or not\(isfinite\(CounterValue\)\)'
+            $q | Should -Match 'LatestMetricTimes.*summarize TimeGenerated=max\(TimeGenerated\) by ResourceId, Metric, InstanceName'
+            $q | Should -Match 'Variants=count_distinct'
+            $q | Should -Match 'ExpectedMetricKeys\s*\| join kind=leftouter LatestMetricValues'
+            $q | Should -Match 'Stale sample|Future sample|Conflicting same-time copies'
+            $q | Should -Match 'DiskUsed=maxif\(CounterValue, Metric == "Disk"'
+            $q | Should -Match 'WarningPercent=Warning, CriticalPercent=Critical'
+            $q | Should -Not -Match 'avg\(|sum\(CounterValue\)|coalesce'
+        }
+
+        It 'evaluates the emitted metric rollup with failure then warning then incomplete precedence' {
+            $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
+            $q = (Get-Panel $book 'workload-metric-details').content.query
+            $expression = [regex]::Match($q, 'MetricStatus=(case\([^\r\n]+\)),' ).Groups[1].Value
+            $expression | Should -Not -BeNullOrEmpty
+            $parts = $expression.Substring(5,$expression.Length-6) -split ', '
+            foreach ($case in @(
+                @{FailedMetrics=1;WarningMetrics=1;UnknownMetrics=1;Categories=3;Expected='Failed'},
+                @{FailedMetrics=0;WarningMetrics=1;UnknownMetrics=1;Categories=3;Expected='Warning'},
+                @{FailedMetrics=0;WarningMetrics=0;UnknownMetrics=1;Categories=3;Expected='Unknown'},
+                @{FailedMetrics=0;WarningMetrics=0;UnknownMetrics=0;Categories=2;Expected='Unknown'},
+                @{FailedMetrics=0;WarningMetrics=0;UnknownMetrics=0;Categories=3;Expected='Good'}
+            )) {
+                $actual=$parts[-1].Trim('"')
+                for($i=0;$i -lt $parts.Count-1;$i+=2) {
+                    $condition=$parts[$i] -replace '\bor\b','-or' -replace '!=','-ne' -replace '>','-gt'
+                    foreach($key in @('FailedMetrics','WarningMetrics','UnknownMetrics','Categories')){$condition=$condition -replace "\b$key\b",[string]$case[$key]}
+                    if(& ([scriptblock]::Create($condition))){$actual=$parts[$i+1].Trim('"');break}
+                }
+                $actual | Should -Be $case.Expected
+            }
         }
 
         It 'keeps guest Perf separate with expected counter destinations, source time and absent/stale/future coverage' {
@@ -306,7 +389,7 @@ Describe 'Offline native fleet Workbook' {
             $request.transformers[0].settings.columns.path | Should -Contain '$.properties.currentVersion'
             $request.transformers[0].settings.columns.path | Should -Contain '$.properties.healthCheckDate'
             $request.transformers[0].settings.columns.path | Should -Contain '$.properties.lastChecked'
-            ($version.content.graphSettings.colorSettings | ConvertTo-Json -Depth 10) | Should -Not -Match 'success|green'
+            ($version.content.tileSettings.secondaryContent | ConvertTo-Json -Depth 10) | Should -Not -Match 'success|green'
             @($book.items[1].content.parameters | Where-Object name -eq 'VersionStamp')[0].value |
                 Should -Be (New-WorkbookAnswer).stamps[0].clusterResourceId.ToLowerInvariant()
             (Get-Panel $book 'stamp-tiles').content.exportedParameters.parameterName | Should -Contain VersionStamp

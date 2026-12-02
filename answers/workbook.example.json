@@ -9,6 +9,11 @@
     "location": "eastus"
   },
   "heartbeatFreshnessMinutes": 15,
+  "metricPolicy": {
+    "cpuUsedPercent": { "warning": 80, "critical": 95 },
+    "memoryUsedPercent": { "warning": 85, "critical": 95 },
+    "diskUsedPercent": { "warning": 80, "critical": 90 }
+  },
   "stamps": [
     {
       "clusterResourceId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example-infra/providers/Microsoft.AzureStackHCI/clusters/stamp-a",

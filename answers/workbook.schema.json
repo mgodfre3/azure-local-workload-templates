@@ -19,6 +19,16 @@
       }
     },
     "heartbeatFreshnessMinutes": { "type": "integer", "minimum": 5, "maximum": 60, "default": 15 },
+    "metricPolicy": {
+      "type": "object", "additionalProperties": false,
+      "description": "Operator-selected guest utilization policy, not Microsoft defaults or SLA. Warning must be lower than critical.",
+      "required": ["cpuUsedPercent", "memoryUsedPercent", "diskUsedPercent"],
+      "properties": {
+        "cpuUsedPercent": { "$ref": "#/definitions/thresholds" },
+        "memoryUsedPercent": { "$ref": "#/definitions/thresholds" },
+        "diskUsedPercent": { "$ref": "#/definitions/thresholds" }
+      }
+    },
     "stamps": {
       "type": "array", "minItems": 1, "maxItems": 20,
       "items": {
@@ -62,6 +72,11 @@
               "properties": {
                 "resourceId": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.HybridCompute/machines/[A-Za-z0-9_.-]+$" },
                 "profile": { "enum": ["fileServer", "iisServer", "sqlServer", "windowsApp", "webServer", "linuxApp"] },
+                "requiredDiskInstances": {
+                  "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true,
+                  "description": "Optional expected individual logical disks/mounts. Missing members prevent green. Other reported disks are also assessed; aggregate total instances are excluded.",
+                  "items": { "type": "string", "minLength": 1, "maxLength": 260 }
+                },
                 "workspaceResourceIds": {
                   "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true,
                   "description": "Optional expected destinations for this workload; must be a subset of the stamp's workspace list. Defaults to all of the stamp's workspaces.",
@@ -69,7 +84,7 @@
                 },
                 "performanceWorkspaceResourceIds": {
                   "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true,
-                  "description": "Optional existing Perf destinations, independently of expected Heartbeat/log destinations; must be a subset of the stamp workspace allowlist. Defaults to this workload's workspaceResourceIds.",
+                  "description": "Optional existing Perf/VM Insights destinations, independently of expected Heartbeat/log destinations; must be a subset of the stamp workspace allowlist. Defaults to this workload's workspaceResourceIds.",
                   "items": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.OperationalInsights/workspaces/[A-Za-z0-9_.-]+$" }
                 }
               }
@@ -80,6 +95,13 @@
     }
   },
   "definitions": {
+    "thresholds": {
+      "type": "object", "additionalProperties": false, "required": ["warning", "critical"],
+      "properties": {
+        "warning": { "type": "number", "minimum": 0, "maximum": 100 },
+        "critical": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
     "guid": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$" }
   }
 }

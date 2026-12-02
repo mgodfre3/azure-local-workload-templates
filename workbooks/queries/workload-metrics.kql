@@ -1,0 +1,73 @@
+__METRIC_MEMBERSHIP__
+let MetricResources = MetricMembership | distinct Stamp, StampId, ResourceId, Profile;
+let RequiredDisks = datatable(ResourceId:string, InstanceName:string)[__DISKS__];
+let PerfMetricValues = materialize(
+__PERF_SOURCES__
+| where TimeGenerated >= ago(1d)
+| where WorkspaceId in~ ({Workspaces})
+| join kind=inner MetricMembership on WorkspaceId, ResourceId
+| extend Metric=case(
+    ObjectName in~ ("Processor","Processor Information") and CounterName =~ "% Processor Time" and InstanceName in~ ("_Total","total"), "CPU",
+    Profile in ("webServer","linuxApp") and ObjectName =~ "Memory" and CounterName =~ "% Used Memory", "Memory",
+    ObjectName in~ ("LogicalDisk","Logical Disk") and CounterName =~ "% Free Space" and isnotempty(InstanceName) and InstanceName !in~ ("_Total","total"), "Disk", "")
+| where isnotempty(Metric)
+| extend InstanceName=case(Metric != "Disk", Metric, Profile in ("webServer","linuxApp"), InstanceName, tolower(InstanceName)),
+    CounterValue=iff(Metric == "Disk", 100.0 - CounterValue, CounterValue),
+    MemoryTotalMiB=real(null), MemoryAvailableMiB=real(null),
+    Source=strcat("Perf / ", ObjectName, " / ", CounterName)
+| project ResourceId, WorkspaceId, TimeGenerated, Metric, InstanceName, CounterValue, MemoryTotalMiB, MemoryAvailableMiB, Source);
+let InsightsMetricValues = materialize(
+__MEMORY_SOURCES__
+| where TimeGenerated >= ago(1d) and Origin == "vm.azm.ms"
+| where (Namespace == "Memory" and Name == "AvailableMB") or (Namespace == "LogicalDisk" and Name == "FreeSpacePercentage")
+| where WorkspaceId in~ ({Workspaces})
+| join kind=inner MetricMembership on WorkspaceId, ResourceId
+| where Namespace != "Memory" or Profile !in ("webServer","linuxApp")
+| extend Metric=iff(Namespace == "Memory", "Memory", "Disk"),
+    MemoryTotalMiB=iff(Namespace == "Memory", todouble(parse_json(Tags)["vm.azm.ms/memorySizeMB"]), real(null)),
+    MemoryAvailableMiB=iff(Namespace == "Memory", Val, real(null))
+| extend CounterValue=iff(Metric == "Disk", 100.0 - Val,
+    iff(isfinite(MemoryTotalMiB) and MemoryTotalMiB > 0 and isfinite(Val) and Val between (0.0 .. MemoryTotalMiB),
+        100.0 * (1.0 - Val / MemoryTotalMiB), real(null))),
+    InstanceName=iff(Metric == "Memory", "Memory", tostring(parse_json(Tags)["vm.azm.ms/mountId"])),
+    Source=strcat("InsightsMetrics / ", Namespace, " / ", Name, iff(Metric == "Memory", " + same-sample memorySizeMB", " / mountId"))
+| extend InstanceName=iff(Metric == "Disk" and Profile !in ("webServer","linuxApp"), tolower(InstanceName), InstanceName)
+| where isnotempty(InstanceName) and InstanceName !in~ ("_Total","total")
+| project ResourceId, WorkspaceId, TimeGenerated, Metric, InstanceName, CounterValue, MemoryTotalMiB, MemoryAvailableMiB, Source);
+let MetricCandidates = materialize(union PerfMetricValues, InsightsMetricValues
+| where TimeGenerated {TimeRange});
+let LatestMetricTimes = MetricCandidates | summarize TimeGenerated=max(TimeGenerated) by ResourceId, Metric, InstanceName;
+let LatestMetricValues = MetricCandidates
+| join kind=inner LatestMetricTimes on ResourceId, Metric, InstanceName, TimeGenerated
+| summarize Variants=count_distinct(strcat(CounterValue, "|", MemoryTotalMiB, "|", MemoryAvailableMiB)),
+    take_any(CounterValue, MemoryTotalMiB, MemoryAvailableMiB, WorkspaceId, Source) by ResourceId, Metric, InstanceName, TimeGenerated;
+let DiskKeys = union RequiredDisks, (union PerfMetricValues, InsightsMetricValues | where Metric == "Disk" | project ResourceId, InstanceName)
+| distinct ResourceId, InstanceName;
+let ExpectedMetricKeys = union
+    (MetricResources | extend Metric=dynamic(["CPU","Memory"]) | mv-expand Metric to typeof(string) | extend InstanceName=Metric),
+    (MetricResources | join kind=leftouter DiskKeys on ResourceId | extend Metric="Disk", InstanceName=iff(isempty(InstanceName), "(unreported)", InstanceName));
+let MetricAssessments = ExpectedMetricKeys
+| join kind=leftouter LatestMetricValues on ResourceId, Metric, InstanceName
+| extend Warning=case(Metric == "CPU", __CPU_WARNING__, Metric == "Memory", __MEMORY_WARNING__, __DISK_WARNING__),
+    Critical=case(Metric == "CPU", __CPU_CRITICAL__, Metric == "Memory", __MEMORY_CRITICAL__, __DISK_CRITICAL__)
+| extend Reason=case(
+    isnull(TimeGenerated) and Metric == "Memory", "No measured physical-memory percent or matching available + total sample",
+    isnull(TimeGenerated), "No matching selected-destination sample",
+    TimeGenerated > now()+2m, "Future sample",
+    TimeGenerated < ago(__FRESHNESS__m), "Stale sample",
+    Variants != 1, "Conflicting same-time copies",
+    isnull(CounterValue) or not(isfinite(CounterValue)) or CounterValue !between (0.0 .. 100.0), "Invalid or incomplete measurement",
+    CounterValue >= Critical, "At or above critical operator policy",
+    CounterValue >= Warning, "At or above warning operator policy", "Within operator policy")
+| extend Status=case(Reason == "At or above critical operator policy", "Failed",
+    Reason == "At or above warning operator policy", "Warning", Reason == "Within operator policy", "Good", "Unknown");
+let MetricRollup = MetricAssessments
+| summarize FailedMetrics=countif(Status == "Failed"), WarningMetrics=countif(Status == "Warning"), UnknownMetrics=countif(Status == "Unknown"),
+    Categories=count_distinct(Metric), CpuUsed=maxif(CounterValue, Metric == "CPU" and Status != "Unknown"),
+    MemoryUsed=maxif(CounterValue, Metric == "Memory" and Status != "Unknown"),
+    DiskUsed=maxif(CounterValue, Metric == "Disk" and Status != "Unknown"),
+    MetricAsOf=min(TimeGenerated), MetricReasons=make_set_if(strcat(Metric, " ", InstanceName, ": ", Reason), Status != "Good", 64) by ResourceId
+| extend MetricStatus=case(FailedMetrics > 0, "Failed", WarningMetrics > 0, "Warning", UnknownMetrics > 0 or Categories != 3, "Unknown", "Good"),
+    MetricDisplay=strcat("CPU ", iff(isnull(CpuUsed), "?", strcat(round(CpuUsed, 0), "%")),
+    " | RAM ", iff(isnull(MemoryUsed), "?", strcat(round(MemoryUsed, 0), "%")),
+    " | Disk ", iff(isnull(DiskUsed), "?", strcat(round(DiskUsed, 0), "%")));
