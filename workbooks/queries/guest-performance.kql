@@ -5,12 +5,13 @@ __PERF_SOURCES__
 | where WorkspaceId in~ ({Workspaces})
 | where ResourceId in (Membership | project ResourceId)
 | extend Metric=case(
-    ObjectName =~ "Processor" and CounterName =~ "% Processor Time" and InstanceName =~ "_Total", "CPU",
-    ObjectName =~ "Memory" and CounterName in~ ("Available MBytes", "Available MBytes Memory"), "Available memory",
+    ObjectName in~ ("Processor", "Processor Information") and CounterName =~ "% Processor Time" and InstanceName in~ ("_Total", "total"), "CPU",
+    ObjectName =~ "Memory" and CounterName in~ ("Available MBytes", "Available MBytes Memory", "Available Bytes"), "Available memory",
     ObjectName in~ ("LogicalDisk", "Logical Disk") and CounterName =~ "% Free Space", "Disk free",
     "")
 | where isnotempty(Metric)
-| summarize arg_max(TimeGenerated, CounterValue) by WorkspaceId, ResourceId, Metric, InstanceName;
+| extend CounterValue=iff(Metric == "Available memory" and CounterName =~ "Available Bytes", CounterValue / 1048576.0, CounterValue)
+| summarize arg_max(TimeGenerated, CounterValue, ObjectName, CounterName) by WorkspaceId, ResourceId, Metric, InstanceName;
 Membership
 | extend Metric=dynamic(["CPU","Available memory","Disk free"])
 | mv-expand Metric to typeof(string)
@@ -26,5 +27,5 @@ Membership
     "Observed (not service health)"),
     Unit=iff(Metric == "Available memory", "MiB", "%"),
     SampleAge=now() - TimeGenerated
-| project Stamp, ResourceId, Profile, WorkspaceId, Metric, InstanceName, CounterValue, Unit, TimeGenerated, SampleAge, Coverage
+| project Stamp, StampId, ResourceId, Profile, WorkspaceId, Metric, InstanceName, CounterValue, Unit, TimeGenerated, SampleAge, Coverage, ObjectName, CounterName
 | order by Stamp asc, ResourceId asc, WorkspaceId asc, Metric asc, InstanceName asc

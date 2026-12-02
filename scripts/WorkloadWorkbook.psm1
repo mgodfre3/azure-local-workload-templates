@@ -13,6 +13,7 @@ function Read-WorkbookMembership {
     $answer = $text | ConvertFrom-Json -AsHashtable
     $inputPaths = @($path)
     $members = @()
+    $performanceMembers = @()
     $stampIds = @{}
     $machineIds = @{}
     $workspaceIds = @{}
@@ -51,27 +52,48 @@ function Read-WorkbookMembership {
             if (($id -split '/')[2] -notmatch '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$') { throw 'Invalid subscription GUID in machine ARM identity.' }
             if ($machineIds.ContainsKey($id)) { throw 'Duplicate or ambiguous machine membership across stamps.' }
             $machineIds[$id] = $true
-            $destinations = @(if ($workload.ContainsKey('workspaceResourceIds')) {
+            $telemetryDestinations = @(if ($workload.ContainsKey('workspaceResourceIds')) {
                 $workload.workspaceResourceIds | ForEach-Object { $_.ToLowerInvariant() }
             } else { $workspaces })
-            if (@($destinations | Sort-Object -Unique).Count -ne $destinations.Count) { throw 'Duplicate workload destination.' }
-            foreach ($workspace in $destinations) {
-                if ($workspace -notin $workspaces) { throw 'Workload destination is outside the selected stamp workspace scopes.' }
-                $members += [ordered]@{
-                    StampId = $stampId; Stamp = $stamp.label; ResourceId = $id
-                    Profile = $workload.profile; WorkspaceId = $workspace
+            foreach ($field in @('workspaceResourceIds', 'performanceWorkspaceResourceIds')) {
+                $destinations = @(if ($workload.ContainsKey($field)) {
+                    $workload[$field] | ForEach-Object { $_.ToLowerInvariant() }
+                } else { $telemetryDestinations })
+                if (@($destinations | Sort-Object -Unique).Count -ne $destinations.Count) { throw "Duplicate workload destination in $field." }
+                foreach ($workspace in $destinations) {
+                    if ($workspace -notin $workspaces) { throw 'Workload destination is outside the selected stamp workspace scopes.' }
+                    $row = [ordered]@{
+                        StampId = $stampId; Stamp = $stamp.label; ResourceId = $id
+                        Profile = $workload.profile; WorkspaceId = $workspace
+                    }
+                    if ($field -eq 'performanceWorkspaceResourceIds') { $performanceMembers += $row } else { $members += $row }
                 }
             }
         }
     }
     if ($workspaceIds.Count -gt 10) { throw 'Workbook supports at most ten distinct workspace query scopes; split larger fleets into separate workbooks.' }
-    if ($machineIds.Count -gt 500 -or $members.Count -gt 1000) { throw 'Workbook membership exceeds the 500-machine/1000-destination-row bound.' }
-    @{ answer = $answer; members = $members; workspaces = @($workspaceIds.Keys | Sort-Object); inputPaths = $inputPaths }
+    if ($machineIds.Count -gt 500 -or $members.Count -gt 1000 -or $performanceMembers.Count -gt 1000) { throw 'Workbook membership exceeds the 500-machine/1000-destination-row bound.' }
+    @{ answer = $answer; members = $members; performanceMembers = $performanceMembers; workspaces = @($workspaceIds.Keys | Sort-Object); inputPaths = $inputPaths }
 }
 
 function ConvertTo-KqlString([string]$Value) {
     # JSON string quoting is also valid for KQL string literals.
     ConvertTo-Json -InputObject $Value -Compress
+}
+
+function New-WorkbookMembershipQuery {
+    param([array]$Members)
+    $rows = foreach ($member in $Members) {
+        @('StampId', 'Stamp', 'ResourceId', 'Profile', 'WorkspaceId') | ForEach-Object { ConvertTo-KqlString $member[$_] }
+    }
+    "let Membership = datatable(StampId:string, Stamp:string, ResourceId:string, Profile:string, WorkspaceId:string)[`n" +
+        ($rows -join ",`n") + @'
+
+]
+| where StampId in~ ({Stamps})
+| where ResourceId in~ ({Resources})
+;
+'@
 }
 
 function New-WorkbookChoice {
@@ -201,6 +223,7 @@ function New-FleetWorkbook {
 | extend Status=$rollup, Title=Stamp, Subtitle=strcat(Failed, " reported failures / ", Unknown, " unknown members; click to drill down")
 "@
     $stampTiles = Set-WorkbookTiles (New-WorkbookResourceQuery 'stamp-tiles' 'Stamp rollup - stamp plus its declared workloads' ($controlPlane.Replace('__RESULT__', $stampResult)) $subscriptions) 'StampId' 'FocusStamp'
+    $stampTiles.content.exportedParameters += @{fieldName='StampId';parameterName='VersionStamp';parameterType=2}
     $controlDetail = @'
 | where '{FocusKind}' == '*' or Kind == '{FocusKind}'
 | where '{FocusStamp}' == '*' or StampId =~ '{FocusStamp}'
@@ -213,31 +236,36 @@ function New-FleetWorkbook {
     $statusDetail.content.exportedParameters = @(@{fieldName='EvidenceResource';parameterName='FocusResource';parameterType=2;defaultValue='*'})
     $statusDetail.content.gridSettings.formatters += @{columnMatch='EvidenceResource';formatter=5}
     $statusDetail.content.gridSettings.formatters += New-WorkbookStatusFormat
-    $versions = (Get-Content (Join-Path $script:Root 'workbooks\queries\platform-version.kql') -Raw).
-        Replace('__CONTROL_PLANE__', $controlPlane.Replace('__RESULT__', '')).
-        Replace('__SUMMARY_IDS__', (($answer.stamps | ForEach-Object { ConvertTo-KqlString ($_.clusterResourceId.ToLowerInvariant() + '/updatesummaries/default') }) -join ','))
-    $versionTiles = New-WorkbookResourceQuery 'version-tiles' 'Current reported Azure Local solution version' ($versions + @'
-
-| extend Title=Stamp, Subtitle=strcat("Last checked: ", VersionLastChecked, " / age: ", VersionAge, " / indexed snapshot; click for stamp details")
-'@) $subscriptions
+    $capacity = (Get-Content (Join-Path $script:Root 'workbooks\queries\platform-version.kql') -Raw).
+        Replace('__CONTROL_PLANE__', $controlPlane.Replace('__RESULT__', ''))
+    $versionQuery = @{
+        version='ARMEndpoint/1.0'; method='GET'; path='{VersionStamp}/updateSummaries/default?api-version=2024-01-01'
+        data=$null; headers=@(); urlParams=@(); batchDisabled=$false
+        transformers=@(@{type='jsonpath';settings=@{tablePath='$';columns=@(
+            @{path='$.properties.currentVersion';columnid='PlatformVersion'},
+            @{path='$.properties.lastChecked';columnid='VersionLastChecked'},
+            @{path='$.properties.lastUpdated';columnid='VersionLastUpdated'},
+            @{path='$.properties.healthState';columnid='UpdateReadiness'},
+            @{path='$.properties.healthCheckDate';columnid='HealthCheckDate'},
+            @{path='$.id';columnid='SourceResourceId'}
+        )}})
+    } | ConvertTo-Json -Depth 15 -Compress
+    $versionTiles = New-WorkbookResourceQuery 'version-tiles' 'Solution version / update readiness - {VersionStamp:label}' $versionQuery $subscriptions
+    $versionTiles.content.queryType = 12
+    $versionTiles.content.resourceType = 'microsoft.resources/subscriptions'
     $versionTiles.content.visualization = 'tiles'
     $versionTiles.content.tileSettings = @{
-        titleContent=@{columnMatch='Title';formatter=1}
+        titleContent=@{columnMatch='UpdateReadiness';formatter=1}
         leftContent=@{columnMatch='PlatformVersion';formatter=1}
-        subtitleContent=@{columnMatch='Subtitle';formatter=1}; showBorder=$true;size='auto'
+        subtitleContent=@{columnMatch='VersionLastChecked';formatter=1}
+        rightContent=@{columnMatch='UpdateReadiness';formatter=18;formatOptions=@{thresholdsOptions='icons';thresholdsGrid=@(
+            @{operator='==';thresholdValue='Failure';representation='critical';text='Reported update readiness: Failure'},
+            @{operator='Default';thresholdValue=$null;representation='unknown';text='Inspect update health-check timestamp'}
+        )}}
+        showBorder=$true;size='auto'
     }
-    $versionTiles.content.exportedParameters = @(@{fieldName='StampId';parameterName='FocusStamp';parameterType=2;defaultValue='*'})
-    $rows = foreach ($member in $members) {
-        @('StampId', 'Stamp', 'ResourceId', 'Profile', 'WorkspaceId') | ForEach-Object { ConvertTo-KqlString $member[$_] }
-    }
-    $membership = "let Membership = datatable(StampId:string, Stamp:string, ResourceId:string, Profile:string, WorkspaceId:string)[`n" +
-        ($rows -join ",`n") + @'
-
-]
-| where StampId in~ ({Stamps})
-| where ResourceId in~ ({Resources})
-;
-'@
+    $versionTiles.content.noDataMessage = 'Unknown: no update summary returned. Check the selected stamp, source timestamps and resource access. No version or health is inferred.'
+    $membership = New-WorkbookMembershipQuery $members
     $heartbeatSources = foreach ($workspace in $workspaces) {
         $literal = ConvertTo-KqlString $workspace
         "(workspace($literal).Heartbeat | where TimeGenerated {TimeRange} | project WorkspaceId=$literal, ResourceId=tolower(_ResourceId), TimeGenerated)"
@@ -272,7 +300,7 @@ function New-FleetWorkbook {
 '@.Replace('__WORKSPACE__', $literal)
     }
     $performance = (Get-Content (Join-Path $script:Root 'workbooks\queries\guest-performance.kql') -Raw).
-        Replace('__MEMBERSHIP__', $membership).
+        Replace('__MEMBERSHIP__', (New-WorkbookMembershipQuery $Configuration.performanceMembers)).
         Replace('__PERF_SOURCES__', ('union ' + ($perfSources -join ",`n"))).
         Replace('__FRESHNESS__', [string]$freshness)
     $summary = @'
@@ -309,6 +337,11 @@ Coverage
         (New-WorkbookChoice Workspaces 'Selected workspace destinations' $workspaceChoices),
         (New-WorkbookChoice Resources 'Workload resources / drilldown' $resourceChoices)
     ) + @($focusParameters) + @(
+        @{id='VersionStamp';name='VersionStamp';label='Version / update readiness stamp (also set by stamp tiles)'
+            type=2;isRequired=$true;isGlobal=$true;value=$answer.stamps[0].clusterResourceId.ToLowerInvariant()
+            jsonData=(ConvertTo-Json -InputObject @($answer.stamps | ForEach-Object {
+                @{value=$_.clusterResourceId.ToLowerInvariant();label=$_.label}
+            }) -Depth 10 -Compress)},
         @{id='MetricStamps';name='MetricStamps';label='Platform metric stamp scope (independent of workload/workspace filters)'
             type=5;isRequired=$true;multiSelect=$true;value=@($answer.stamps.clusterResourceId)
             typeSettings=@{additionalResourceOptions=@();showDefault=$false;componentIdOnly=$true
@@ -352,12 +385,14 @@ Heartbeat freshness: **$freshness minutes** at every expected destination. Missi
 **Drilldown:** summary -> stamp -> workload row. Clear selection dropdowns to reset. ARG is eventually consistent; source times may be unavailable.
 '@}},
             $statusDetail,
-            (New-WorkbookResourceQuery 'platform-version' 'Azure Local solution version and reported hardware capacity (source timestamps below)' $versions $subscriptions),
+            (New-WorkbookResourceQuery 'platform-version' 'Reported stamp hardware capacity (inventory, not utilization)' $capacity $subscriptions),
             @{type=1;name='platform-metrics-contract';content=@{json=@'
 ### Stamp performance
 **Host/stamp, not guest Perf.** Requires existing AzureEdgeTelemetryAndDiagnostics and cluster metrics read access. Use the independent **Platform metric stamp scope** picker. Missing/stale series are unavailable, never zero or healthy.
 
-CPU = maximum % per bucket; memory/storage = average bytes. Split by resource/node (storage also LUN); no replicated-volume grand total. Inspect sample time. Version above is solution-bundle version, not guest OS/agent version.
+CPU = maximum % per bucket; memory/storage = average bytes. Split by resource/node (storage also LUN); no replicated-volume grand total. Inspect sample time.
+
+**Version tile:** direct read of the selected stamp's update summary, independent of ARG indexing and the time window. The displayed timestamp is the version's **last checked**, not query time. **Update readiness is not overall stamp or workload health**; check its health-check timestamp in the tile's data view before acting. Choose the version stamp explicitly or click a stamp tile. Version is the solution bundle, not guest OS/agent version.
 '@}},
             (New-WorkbookPlatformMetric 'stamp-cpu' 'Stamp node CPU - maximum % (host + guest demand)' 'Saturation-Hyper-V Hypervisor Logical Processor\% Total Run Time' @('ClusterName','ClusterNodeName') 4),
             (New-WorkbookPlatformMetric 'stamp-memory' 'Stamp node memory used - average bytes' 'Availability-Clusternode Memory Used' @('ClusterName','ClusterNodeName') 3),
@@ -366,7 +401,7 @@ CPU = maximum % per bucket; memory/storage = average bytes. Split by resource/no
             (New-WorkbookPlatformMetric 'stamp-storage-available' 'Stamp volume available - average bytes by node / LUN' 'Saturation-volume size available' @('ClusterName','LUN','ClusterNodeName') 3),
             @{type=1;name='guest-collection-contract';content=@{json=@'
 ### Workload guests
-**Existing collection:** AMA Heartbeat + Windows System/Application levels 1-3 or selected Linux Warning+ syslog. A quiet warning log is not agent failure. **Guest performance:** optional `Perf` CPU, available-memory and disk-free samples below; missing samples do not prove collection is disabled. VM power/provisioning and Arc connectivity come from ARM/ARG, not Event logs.
+**Existing collection:** AMA Heartbeat + Windows System/Application levels 1-3 or selected Linux Warning+ syslog. A quiet warning log is not agent failure. **Guest performance:** existing `Perf` CPU, available-memory and disk-free samples below can use independently declared performance destinations. Windows bytes are normalized to MiB; Linux `total` and Windows `_Total` CPU instances are supported. Missing samples do not prove collection is disabled. VM power/provisioning and Arc connectivity come from ARM/ARG, not Event logs.
 
 Opt-in guest Perf is **off by default** and adds ingestion/retention/query cost. Inspect inherited DCRs/VM Insights before enabling; no DCR, agent, access, host Insights or recurring service probe is changed by this Workbook. Authorization errors must be resolved separately from absent collection.
 '@}},

@@ -50,6 +50,11 @@
                   "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true,
                   "description": "Optional expected destinations for this workload; must be a subset of the stamp's workspace list. Defaults to all of the stamp's workspaces.",
                   "items": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.OperationalInsights/workspaces/[A-Za-z0-9_.-]+$" }
+                },
+                "performanceWorkspaceResourceIds": {
+                  "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true,
+                  "description": "Optional existing Perf destinations, independently of expected Heartbeat/log destinations; must be a subset of the stamp workspace allowlist. Defaults to this workload's workspaceResourceIds.",
+                  "items": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.OperationalInsights/workspaces/[A-Za-z0-9_.-]+$" }
                 }
               }
             }

@@ -80,6 +80,26 @@ Describe 'Offline native fleet Workbook' {
             { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*outside*workspace scopes*'
         }
 
+        It 'keeps inherited performance destinations independent of expected ingestion destinations and validates their scope' {
+            $a = New-WorkbookAnswer
+            $primary = $a.stamps[0].workspaceResourceIds[0]
+            $performance = $primary -replace 'logs-a$', 'logs-a-perf'
+            $a.stamps[0].workspaceResourceIds += $performance
+            foreach ($workload in $a.stamps[0].workloads) { $workload.workspaceResourceIds = @($primary) }
+            $a.stamps[0].workloads[1].performanceWorkspaceResourceIds = @($performance)
+            $config = Read-WorkbookMembership (Write-WorkbookAnswer $a)
+            $id = $a.stamps[0].workloads[1].resourceId.ToLowerInvariant()
+            @($config.members | Where-Object ResourceId -eq $id)[0].WorkspaceId | Should -Be $primary.ToLowerInvariant()
+            @($config.performanceMembers | Where-Object ResourceId -eq $id)[0].WorkspaceId | Should -Be $performance.ToLowerInvariant()
+            $book = New-FleetWorkbook $config
+            $ingestion = ((Get-Panel $book 'resource-coverage').content.query -split 'let Heartbeats =')[0]
+            $ingestion | Should -Not -Match ([regex]::Escape($performance.ToLowerInvariant()))
+            $a.stamps[0].workloads[1].performanceWorkspaceResourceIds = @($performance -replace 'logs-a-perf$', 'unselected')
+            { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*outside*workspace scopes*'
+            $a.stamps[0].workloads[1].performanceWorkspaceResourceIds = @($performance, ($performance -replace 'logs-a-perf$', 'LOGS-A-PERF'))
+            { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*Duplicate workload destination*'
+        }
+
         It 'parenthesizes every inline datatable union operand in fully expanded single and multi-workspace evidence queries' {
             foreach ($single in @($true, $false)) {
                 $a = New-WorkbookAnswer
@@ -107,7 +127,7 @@ Describe 'Offline native fleet Workbook' {
 
         It 'preserves expected control-plane members and never substitutes successful provisioning for service health' {
             $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
-            foreach ($name in @('health-tiles','stamp-tiles','status-details','platform-version','version-tiles')) {
+            foreach ($name in @('health-tiles','stamp-tiles','status-details','platform-version')) {
                 $query = (Get-Panel $book $name).content.query
                 $query | Should -Not -Match '__[A-Z_]+__'
                 $query | Should -Match 'summarize Anchor=count\(\)'
@@ -188,9 +208,12 @@ Describe 'Offline native fleet Workbook' {
             $query = (Get-Panel $book 'guest-performance').content.query
             $query | Should -Match 'join kind=leftouter Samples on WorkspaceId, ResourceId, Metric'
             $query | Should -Match 'dynamic\(\["CPU","Available memory","Disk free"\]\)'
-            $query | Should -Match 'arg_max\(TimeGenerated, CounterValue\).*Metric, InstanceName'
+            $query | Should -Match 'arg_max\(TimeGenerated, CounterValue, ObjectName, CounterName\).*Metric, InstanceName'
             $query | Should -Match 'LogicalDisk", "Logical Disk'
             $query | Should -Match 'Available MBytes", "Available MBytes Memory'
+            $query | Should -Match 'Processor", "Processor Information'
+            $query | Should -Match 'InstanceName in~ \("_Total", "total"\)'
+            $query | Should -Match 'CounterName =~ "Available Bytes", CounterValue / 1048576.0'
             $query | Should -Match 'TimeGenerated < ago\(15m\)'
             $query | Should -Match 'Unknown: destination not selected'
             $query | Should -Match 'Unknown: no matching Perf sample'
@@ -206,11 +229,25 @@ Describe 'Offline native fleet Workbook' {
 
         It 'queries solution version and stamp hardware without passing off guest versions or metrics as stamp values' {
             $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
+            $version = Get-Panel $book 'version-tiles'
+            $version.content.queryType | Should -Be 12
+            $request = $version.content.query | ConvertFrom-Json -AsHashtable
+            $request.method | Should -Be GET
+            $request.path | Should -Be '{VersionStamp}/updateSummaries/default?api-version=2024-01-01'
+            $request.headers.Count | Should -Be 0
+            $request.transformers[0].settings.tablePath | Should -Be '$'
+            $request.transformers[0].settings.columns.path | Should -Contain '$.properties.currentVersion'
+            $request.transformers[0].settings.columns.path | Should -Contain '$.properties.healthCheckDate'
+            $request.transformers[0].settings.columns.path | Should -Contain '$.properties.lastChecked'
+            ($version.content.tileSettings | ConvertTo-Json -Depth 10) | Should -Not -Match 'success|green'
+            @($book.items[1].content.parameters | Where-Object name -eq 'VersionStamp')[0].value |
+                Should -Be (New-WorkbookAnswer).stamps[0].clusterResourceId.ToLowerInvariant()
+            (Get-Panel $book 'stamp-tiles').content.exportedParameters.parameterName | Should -Contain VersionStamp
             $query = (Get-Panel $book 'platform-version').content.query
-            $query | Should -Match 'properties.currentVersion'
             $query | Should -Match 'properties.reportedProperties.nodes'
             $query | Should -Match 'MissingCores > 0'
             $query | Should -Match 'MissingMemory > 0'
+            $query | Should -Not -Match 'updateSummaries|SolutionVersion|__SUMMARY_IDS__'
             $query | Should -Not -Match 'properties.agentVersion|properties.osVersion|properties.reportedProperties.clusterVersion'
             $metrics = @($book.items | Where-Object type -eq 10)
             $metrics.Count | Should -Be 5
