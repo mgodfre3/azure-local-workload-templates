@@ -8,6 +8,8 @@ Use an existing Windows Server guest in each stamp's private network. `guest/Ins
 
 The runner starts an isolated worker process for each check, terminates it after 20 seconds, and removes its exact transient result files. A file lock also prevents concurrent direct invocations. At most eight targets are permitted per probe. It does not repair or restart services.
 
+SQL connection setup allows 15 seconds, with a five-second query timeout. Both remain subject to the same **20-second total worker limit**, including process startup and credential handling; they are not additive promises of extra runtime. Exceeding the total limit produces `Unknown / ProbeTimeout`. An eight-second connection allowance can reject a working encrypted authenticated assertion before native client setup completes. A slow successful assertion is still reported with its actual duration, not as an availability or latency SLA.
+
 | Profile | Peer assertion | Credential/access |
 |---|---|---|
 | iisServer, webServer | Existing private HTTP `/` returns 200 with the SHA256 of the UTF-8 trimmed expected reference page; redirects disabled; response at most 64 KiB | No authentication; this asserts reference-page reachability/content, not authenticated user access |

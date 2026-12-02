@@ -72,7 +72,7 @@ Describe 'Opt-in recurring service checks' {
             $builder.IntegratedSecurity | Should -BeTrue
             $builder.Encrypt | Should -BeTrue
             $builder.TrustServerCertificate | Should -Be $trust
-            $builder.ConnectTimeout | Should -Be 8
+            $builder.ConnectTimeout | Should -Be 15
             $builder.UserID | Should -BeNullOrEmpty
             $builder.Password | Should -BeNullOrEmpty
         }
@@ -114,6 +114,34 @@ Describe 'Opt-in recurring service checks' {
         $emitted[0].targetResourceId | Should -Be $c.targets[0].resourceId.ToLowerInvariant()
         @((Get-ChildItem (Join-Path $TestDrive 'state'))).Count | Should -Be 0
         Should -Invoke Write-EventLog -Times 2 -ParameterFilter {$EventId -eq 42001 -and $EntryType -eq 'Information'}
+    }
+    It 'keeps SQL connection setup inside the same hard worker deadline' {
+        $null=New-Item -ItemType Directory (Join-Path $TestDrive 'state') -Force
+        $script:emitted=@()
+        Mock Write-EventLog { $script:emitted+=($Message|ConvertFrom-Json) }
+        Mock Stop-Process {}
+        Mock Start-Process {
+            '{"status":"Pass","reason":"Verified"}'|Set-Content $RedirectStandardOutput
+            ''|Set-Content $RedirectStandardError
+            $p=[pscustomobject]@{Id=987654;HasExited=$true;Handle=[IntPtr]1;ExitCode=0;Duration=$script:simulatedRuntime}
+            $p|Add-Member ScriptMethod WaitForExit {
+                param($timeout)
+                if($timeout -ne 20000){throw 'The hard worker limit changed.'}
+                $this.Duration -lt $timeout
+            }
+            $p|Add-Member ScriptMethod Dispose {}
+            $p
+        }
+        $c=New-CheckConfiguration
+        $script:simulatedRuntime=16000
+        Invoke-ServiceCheckCycle $c $TestDrive $runner (Join-Path $TestDrive 'configuration.json')
+        $script:simulatedRuntime=21000
+        Invoke-ServiceCheckCycle $c $TestDrive $runner (Join-Path $TestDrive 'configuration.json')
+        $emitted[0].status | Should -Be 'Pass'
+        $emitted[1].status | Should -Be 'Unknown'
+        $emitted[1].reason | Should -Be 'ProbeTimeout'
+        Should -Invoke Stop-Process -Times 1 -Exactly -ParameterFilter {$Id -eq 987654 -and $Force}
+        @(Get-ChildItem (Join-Path $TestDrive 'state')).Count | Should -Be 0
     }
     It 'uses a five-minute nonoverlapping limited task, not a credential-bearing schedule' {
         $s=Get-Content (Join-Path $root 'guest\Install-ServiceChecks.ps1') -Raw

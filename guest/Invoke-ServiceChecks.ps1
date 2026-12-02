@@ -138,7 +138,7 @@ public static class ServiceCheckLogon {
                 $builder['Integrated Security'] = $true
                 $builder['Encrypt'] = $true
                 $builder['TrustServerCertificate'] = $Target.trustServerCertificate
-                $builder['Connect Timeout'] = 8
+                $builder['Connect Timeout'] = 15
                 $builder['Application Name'] = 'AzureLocalWorkloadChecks'
                 $connection = New-Object Data.SqlClient.SqlConnection($builder.ConnectionString)
                 try {
