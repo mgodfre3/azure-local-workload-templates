@@ -102,4 +102,24 @@ Describe 'Opt-in recurring service checks' {
         $s | Should -Match 'ExecutionTimeLimit \(New-TimeSpan -Minutes 4\)'
         $s | Should -Not -Match 'Register-ScheduledTask[^\r\n]*-Password'
     }
+    It 'keeps the actual target ownership marker within the local account description limit' {
+        $t=$null;$e=$null
+        $targetAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'guest\Initialize-ServiceCheckTarget.ps1'),[ref]$t,[ref]$e)
+        $assignment=$targetAst.Find({param($n)
+            $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$owner'
+        },$true)
+        $TargetResourceId=(New-CheckConfiguration).targets[0].resourceId
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try {
+            . ([scriptblock]::Create($assignment.Extent.Text))
+            $first=$owner
+            $owner.Length | Should -BeLessOrEqual 48
+            $TargetResourceId=$TargetResourceId.ToUpperInvariant()
+            . ([scriptblock]::Create($assignment.Extent.Text))
+            $owner | Should -BeExactly $first
+            $TargetResourceId+='-other'
+            . ([scriptblock]::Create($assignment.Extent.Text))
+            $owner | Should -Not -BeExactly $first
+        } finally { $sha.Dispose() }
+    }
 }

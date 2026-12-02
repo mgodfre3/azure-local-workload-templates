@@ -18,7 +18,7 @@ if ($TargetResourceId -inotmatch '^/subscriptions/[0-9a-fA-F-]{36}/resourceGroup
     throw 'Exact target/stamp identity required.'
 }
 $sha=[Security.Cryptography.SHA256]::Create()
-try { $owner='AzureLocalWorkloadChecks:'+([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($TargetResourceId.ToLowerInvariant())))).Replace('-','').Substring(0,32) }
+try { $owner='WLCHECK:'+([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($TargetResourceId.ToLowerInvariant())))).Replace('-','').Substring(0,32) }
 finally { $sha.Dispose() }
 $user=Get-LocalUser -Name wlcheck -ErrorAction SilentlyContinue
 if ($user -and $user.Description -cne $owner) { throw 'Refusing to adopt an existing unowned account.' }
