@@ -76,6 +76,30 @@ Describe 'Offline native fleet Workbook' {
             { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*outside*workspace scopes*'
         }
 
+        It 'parenthesizes every inline datatable union operand in fully expanded single and multi-workspace evidence queries' {
+            foreach ($single in @($true, $false)) {
+                $a = New-WorkbookAnswer
+                if ($single) { $a.stamps = @($a.stamps[0]) }
+                $config = Read-WorkbookMembership (Write-WorkbookAnswer $a)
+                $book = New-FleetWorkbook $config
+                $query = $book.items[4].content.query
+                foreach ($parameter in $book.items[1].content.parameters) {
+                    $value = if ($parameter.name -eq 'TimeRange') { '>= ago(24h)' } else {
+                        ($parameter.value | ForEach-Object { "'$_'" }) -join ','
+                    }
+                    $query = $query.Replace("{$($parameter.name)}", $value)
+                }
+                $query | Should -Not -Match '\{(Stamps|Resources|Workspaces|TimeRange)\}'
+                # union accepts named tables or parenthesized tabular expressions, not bare datatable.
+                $query | Should -Not -Match ',\s*datatable\s*\('
+                @([regex]::Matches($query, '\(datatable\(TimeGenerated:datetime, _ResourceId:string, Type:string\)\[\]\)')).Count |
+                    Should -Be $config.workspaces.Count
+                $legacy = $query.Replace('(datatable(TimeGenerated:datetime, _ResourceId:string, Type:string)[])',
+                    'datatable(TimeGenerated:datetime, _ResourceId:string, Type:string)[]')
+                $legacy | Should -Match ',\s*datatable\s*\('
+            }
+        }
+
         It 'rejects duplicate or ambiguous identities case-insensitively and rejects injection/unknown fields' {
             $a = New-WorkbookAnswer
             $a.stamps[1].clusterResourceId = $a.stamps[0].clusterResourceId

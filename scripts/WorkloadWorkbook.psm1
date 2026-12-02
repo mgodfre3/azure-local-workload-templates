@@ -127,7 +127,7 @@ function New-FleetWorkbook {
         $literal = ConvertTo-KqlString $workspace
         @'
 (union isfuzzy=true workspace(__WORKSPACE__).Event, workspace(__WORKSPACE__).Syslog,
-    datatable(TimeGenerated:datetime, _ResourceId:string, Type:string)[]
+    (datatable(TimeGenerated:datetime, _ResourceId:string, Type:string)[])
 | where TimeGenerated {TimeRange}
 | extend Severity=iff(Type == 'Event', tostring(column_ifexists('EventLevelName','')), tostring(column_ifexists('SeverityLevel','')))
 | where (Type == 'Event' and Severity in~ ('Warning','Error','Critical'))

@@ -16,6 +16,8 @@ Freshness defaults to 15 minutes (answer-file range 5-60), relative to **now**. 
 
 `Event` and `Syslog` are optional OS-specific tables. Their query uses `union isfuzzy=true` with a typed empty leg to tolerate absent OS tables, and labels no matching evidence as Unknown. **Do not dismiss partial-query warnings**: an empty or partially resolved event list does not prove a clean system or collection completeness. The separate Heartbeat query references every configured workspace strictly; authentication, invalid-workspace and unavailable-table errors remain errors, not a healthy fallback.
 
+Inline `datatable(...)[]` expressions used as `union` operands must be enclosed in parentheses. The exporter applies this to each workspace's empty evidence leg; the standalone membership `let` datatable is not a union operand. If an earlier generated Workbook reports a parse error at `datatable`, regenerate it and replace its Gallery Template JSON rather than changing resource filters.
+
 All configured workspaces are explicit query scopes even if some are deselected by display filters. Viewers need query access to all of them. Use a separate Workbook/answer file for a narrower security boundary. These filters are not authorization controls.
 
 ## Multi-stamp data contract
