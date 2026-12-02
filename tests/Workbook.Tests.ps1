@@ -74,6 +74,8 @@ Describe 'Offline native fleet Workbook' {
             $query | Should -Match 'ago\(12m\)'
             $query | Should -Match 'Variants != 1'
             (Get-Panel $book 'workload-cards').content.query | Should -Match 'ServiceStatus == "Failed", "Failed"'
+            (Get-Panel $book 'resource-coverage').content.query | Should -Match 'Ingestion only; see application checks'
+            (Get-Panel $book 'resource-coverage').content.query | Should -Not -Match 'deployment-only checks'
             $w.profile='linuxApp'
             { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*Service profile*'
         }
@@ -487,6 +489,25 @@ Describe 'Offline native fleet Workbook' {
             $query | Should -Not -Match ',\s*datatable\s*\('
             $withoutHosts = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
             (Get-Panel $withoutHosts 'host-overview').content.query | Should -Match '"EXAMPLE stamp A", 0'
+        }
+
+        It 'budgets host snapshot cadence independently from guest and service freshness' {
+            $a = New-WorkbookAnswer
+            Add-WorkbookHosts $a
+            $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer $a))
+            (Get-Panel $book 'host-nodes').content.query | Should -Match 'NodeSnapshotTime >= ago\(20m\)'
+            (Get-Panel $book 'host-volumes').content.query | Should -Match 'VolumeSnapshotTime >= ago\(20m\)'
+            (Get-Panel $book 'resource-coverage').content.query | Should -Match 'ago\(15m\)'
+            $a.hostSnapshotFreshnessMinutes = 25
+            $a.heartbeatFreshnessMinutes = 7
+            $book = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer $a))
+            (Get-Panel $book 'host-nodes').content.query | Should -Match 'NodeSnapshotTime >= ago\(25m\)'
+            (Get-Panel $book 'resource-coverage').content.query | Should -Match 'ago\(7m\)'
+            (Get-Panel $book 'service-check-details').content.query | Should -Match 'ago\(12m\)'
+            foreach ($invalid in 14, 61) {
+                $a.hostSnapshotFreshnessMinutes = $invalid
+                { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw
+            }
         }
 
         It 'rejects duplicate or ambiguous identities case-insensitively and rejects injection/unknown fields' {

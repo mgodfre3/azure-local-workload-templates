@@ -42,7 +42,11 @@ let StampState = ExpectedMembers
 | extend OperationalReason=case(ReportedFailure, "Reported stamp control-plane failure",
         isempty(ObservedId), "Stamp absent, unreadable or not indexed",
         Status == "Good", strcat(ExpectedNodes, "/", ExpectedNodes, " expected nodes reporting; cluster connected"),
-        "Incomplete fresh expected-node signals or unverified control plane");
+        isnull(NodeSnapshotTime), "No host snapshot with a valid source timestamp",
+        isnull(CpuComplete) or not(CpuComplete) or isnull(MemoryComplete) or not(MemoryComplete),
+            strcat("Host snapshot ", NodeSnapshotTime, "; CPU ", CpuNodes, "/", ExpectedNodes,
+                "; memory ", MemoryNodes, "/", ExpectedNodes, "; age budget ", HostFreshnessMinutes, "m"),
+        strcat("Unverified stamp provisioning/connectivity: ", Provisioning, " / ", ClusterConnectivity));
 let OperationalRows = union WorkloadState, StampState
 | extend QueryAsOf=now(), Source="Indexed ARG control plane + fresh exact-member Logs; not service health";
 __RESULT__

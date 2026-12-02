@@ -82,6 +82,7 @@ let VolumeSummary = VolumeCoverage
 | summarize ReportedVolumes=count(), ValidVolumes=countif(VolumeValid and Fresh),
     VolumeTotalBytes=sumif(TotalBytes, VolumeValid and Fresh), VolumeUsedBytes=sumif(UsedBytes, VolumeValid and Fresh) by StampId;
 let HostSummary = HostStamps
+| extend HostFreshnessMinutes=__FRESHNESS__
 | join kind=leftouter ComputeSummary on StampId
 | join kind=leftouter NodeSnapshots on StampId
 | join kind=leftouter VolumeSummary on StampId

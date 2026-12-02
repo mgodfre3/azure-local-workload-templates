@@ -19,6 +19,7 @@
       }
     },
     "heartbeatFreshnessMinutes": { "type": "integer", "minimum": 5, "maximum": 60, "default": 15 },
+    "hostSnapshotFreshnessMinutes": { "type": "integer", "minimum": 15, "maximum": 60, "default": 20 },
     "serviceFreshnessMinutes": { "type": "integer", "minimum": 10, "maximum": 30, "default": 12 },
     "metricPolicy": {
       "type": "object", "additionalProperties": false,

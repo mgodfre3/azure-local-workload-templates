@@ -349,11 +349,12 @@ function New-FleetWorkbook {
 | project WorkspaceId=__WORKSPACE__, ResourceId=tolower(_ResourceId), TimeGenerated, EventLog, EventID, EventData, RenderedDescription)
 '@.Replace('__WORKSPACE__', $literal)
     }
+    $hostFreshness = if ($answer.ContainsKey('hostSnapshotFreshnessMinutes')) { $answer.hostSnapshotFreshnessMinutes } else { 20 }
     $hostSnapshots = (Get-Content (Join-Path $script:Root 'workbooks\queries\host-snapshots.kql') -Raw).
         Replace('__HOST_MEMBERSHIP__', (New-WorkbookMembershipQuery $Configuration.hosts -HostNodes)).
         Replace('__HOST_STAMPS__', $hostStamps).
         Replace('__HOST_EVENT_SOURCES__', ('union ' + ($hostSources -join ",`n"))).
-        Replace('__FRESHNESS__', [string]$freshness)
+        Replace('__FRESHNESS__', [string]$hostFreshness)
     $hostOverviewResult = @'
 HostSummary
 | mv-expand Metric=dynamic(["CPU","Memory","Storage"]) to typeof(string)
@@ -458,7 +459,8 @@ datatable(Title:string)["Workloads","Stamps","Assessed members"]
 AssessedRows
 | summarize $rollupCounts, SampleTime=min(SampleTime) by StampId, Stamp
 | extend Status=$assessmentRollup, Title=Stamp, Display=strcat(Good, " / ", Total), ShowDetails="yes", Focus="*",
-    Subtitle=strcat(Good, "/", Total, " pass; ", Failed, " failed; ", Warning, " warning; ", Unknown, " unassessed")
+    Subtitle=strcat(Good, "/", Total, " pass; ", Failed, " failed; ", Warning, " warning; ", Unknown,
+        " unassessed | oldest ", format_datetime(SampleTime, "MM-dd HH:mm"), "Z")
 "@
     $stampTiles = Set-WorkbookStatusPanel (Set-WorkbookTiles (New-WorkbookQuery 'stamp-tiles' 'Stamp rollup - reporting + selected workload policy' ($assessment.Replace('__RESULT__', $operationalStamps)) $workspaces[0]) 'StampId' 'FocusStamp')
     $stampTiles.content.tileSettings.leftContent = @{columnMatch='Good';formatter=12}
@@ -599,6 +601,12 @@ Coverage
 | project Stamp, StampId, ResourceId, Profile, WorkspaceId, LastHeartbeat, Telemetry, ServiceHealth
 | order by Stamp asc, ResourceId asc, WorkspaceId asc
 '@
+    $coverageHeartbeat = $heartbeat
+    if ($Configuration.services.Count) {
+        $coverageHeartbeat = $heartbeat.Replace('ServiceHealth="Unavailable: deployment-only checks"',
+            'ServiceHealth="Ingestion only; see application checks"')
+        $summary = $summary.Replace('Unavailable: no recurring synthetic checks', 'Ingestion only; see application checks')
+    }
     $stampChoices = @($members | Sort-Object { $_['StampId'] } -Unique | ForEach-Object { [ordered]@{ value=$_.StampId; label=$_.Stamp; selected=$true } })
     $resourceChoices = @($members | Sort-Object { $_['ResourceId'] } -Unique | ForEach-Object { [ordered]@{ value=$_.ResourceId; label="$(($_.ResourceId -split '/')[-1]) [$($_.Profile)]"; selected=$true; group=$_.Stamp } })
     $workspaceChoices = @($workspaces | ForEach-Object { [ordered]@{ value=$_; label="$(($_ -split '/')[-1]) [$(($_ -split '/')[4])]"; selected=$true } })
@@ -684,7 +692,7 @@ ServiceRollup
             (New-WorkbookResourceQuery 'platform-version' 'Reported stamp hardware capacity (inventory, not utilization)' $capacity $subscriptions),
             @{type=1;name='platform-metrics-contract';content=@{json=@'
 ### Stamp performance
-**Existing Azure Local Insights SDDC snapshots, not workload guest counters.** Requires explicit expected host identities/names and existing Event 3000/3002 destinations. Stamp selection, stamp-tile drilldown, selected workspaces and time window apply; workload-resource filters do not hide expected hosts. Latest selected snapshot within 24h; the Heartbeat freshness setting also bounds snapshot age. Missing/invalid/stale/future data stays Unknown.
+**Existing Azure Local Insights SDDC snapshots, not workload guest counters.** Requires explicit expected host identities/names and existing Event 3000/3002 destinations. Stamp selection, stamp-tile drilldown, selected workspaces and time window apply; workload-resource filters do not hide expected hosts. Latest selected snapshot within 24h; separate `hostSnapshotFreshnessMinutes` defaults to 20 minutes for the 15-minute source cadence plus ingestion margin. Guest/Heartbeat freshness is unchanged. Missing/invalid/stale/future data stays Unknown.
 
 **CPU:** SDDC-reported node utilization, weighted by reported logical processors, only with every expected node present exactly once. **Memory:** physical bytes summed across every expected node, shown as GiB used/total. **Storage:** latest single cluster snapshot, each stable volume ID once, shown as TiB used/total; logical volumes, not physical pool capacity or replicated footprint. Duplicate/invalid volume entries invalidate the total. Source workspace, reporting node and timestamps are in the data views. These are latest samples, not time-window averages. Green here means fresh complete sample coverage, never healthy services; historical Health events do not prove current fault clearance.
 
@@ -700,8 +708,8 @@ ServiceRollup
 Opt-in guest Perf is **off by default** and adds ingestion/retention/query cost. Inspect inherited DCRs/VM Insights before enabling; no DCR, agent, access, host Insights or recurring service probe is changed by this Workbook. Authorization errors must be resolved separately from absent collection.
 '@}},
             (New-WorkbookQuery 'guest-performance' 'Guest CPU / memory / disk - observed Perf samples, not stamp or service health' $performance $workspaces[0]),
-            (New-WorkbookQuery 'fleet-overview' 'Fleet -> stamp: declared workload telemetry coverage' ($heartbeat.Replace('__RESULT__', $summary)) $workspaces[0]),
-            (New-WorkbookQuery 'resource-coverage' 'Stamp -> resource: exact workload / selected destination coverage' ($heartbeat.Replace('__RESULT__', $detail)) $workspaces[0]),
+            (New-WorkbookQuery 'fleet-overview' 'Fleet -> stamp: declared workload telemetry coverage' ($coverageHeartbeat.Replace('__RESULT__', $summary)) $workspaces[0]),
+            (New-WorkbookQuery 'resource-coverage' 'Stamp -> resource: exact workload / selected destination coverage' ($coverageHeartbeat.Replace('__RESULT__', $detail)) $workspaces[0]),
             (New-WorkbookQuery 'resource-events' 'Resource evidence: latest 200 OS warnings/errors and deployment markers (not service health)' $events $workspaces[0])
             )}}
         )
