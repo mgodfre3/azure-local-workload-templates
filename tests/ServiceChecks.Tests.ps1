@@ -59,6 +59,24 @@ Describe 'Opt-in recurring service checks' {
         $t.targetName='web'
         { Assert-ServiceCheckConfiguration $c } | Should -Throw
     }
+    It 'builds supported SQL keywords with integrated identity and explicit certificate policy' {
+        $statements=@($ast.FindAll({param($n)
+            $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+                $n.Left.Extent.Text -match '^\$builder(?:\[|\.|$)'
+        },$true)|ForEach-Object {$_.Extent.Text})
+        foreach($trust in $false,$true){
+            $Target=[pscustomobject]@{address='192.168.10.20';trustServerCertificate=$trust}
+            . ([scriptblock]::Create(($statements -join "`n")))
+            $builder.DataSource | Should -Be 'tcp:192.168.10.20,1433'
+            $builder.InitialCatalog | Should -Be 'master'
+            $builder.IntegratedSecurity | Should -BeTrue
+            $builder.Encrypt | Should -BeTrue
+            $builder.TrustServerCertificate | Should -Be $trust
+            $builder.ConnectTimeout | Should -Be 8
+            $builder.UserID | Should -BeNullOrEmpty
+            $builder.Password | Should -BeNullOrEmpty
+        }
+    }
     It 'bounds content bytes instead of reading arbitrary response sizes' {
         $stream=[IO.MemoryStream]::new([byte[]](1,2,3,4))
         try { { Read-ServiceBoundedBytes $stream 3 } | Should -Throw 'ContentLimit' }

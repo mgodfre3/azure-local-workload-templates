@@ -133,13 +133,13 @@ public static class ServiceCheckLogon {
             $identity = [Security.Principal.WindowsIdentity]::Impersonate($token)
             if ($Target.type -eq 'SqlQuery') {
                 $builder = New-Object Data.SqlClient.SqlConnectionStringBuilder
-                $builder.DataSource = "tcp:$($Target.address),1433"
-                $builder.InitialCatalog = 'master'
-                $builder.IntegratedSecurity = $true
-                $builder.Encrypt = $true
-                $builder.TrustServerCertificate = $Target.trustServerCertificate
-                $builder.ConnectTimeout = 8
-                $builder.ApplicationName = 'AzureLocalWorkloadChecks'
+                $builder['Data Source'] = "tcp:$($Target.address),1433"
+                $builder['Initial Catalog'] = 'master'
+                $builder['Integrated Security'] = $true
+                $builder['Encrypt'] = $true
+                $builder['TrustServerCertificate'] = $Target.trustServerCertificate
+                $builder['Connect Timeout'] = 8
+                $builder['Application Name'] = 'AzureLocalWorkloadChecks'
                 $connection = New-Object Data.SqlClient.SqlConnection($builder.ConnectionString)
                 try {
                     $connection.Open()
