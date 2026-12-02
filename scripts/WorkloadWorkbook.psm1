@@ -454,7 +454,7 @@ AssessedRows
     $workloadCards = Set-WorkbookStatusPanel (Set-WorkbookTiles (New-WorkbookQuery 'workload-cards' 'Workloads - click a card for metrics, policy and reasons' ($assessment.Replace('__RESULT__', @'
 AssessedRows
 | where Kind == "Workload"
-| extend Title=tostring(split(ResourceId, "/")[-1]), Display=MetricDisplay,
+| extend Title=strcat(Stamp, " / ", tostring(split(ResourceId, "/")[-1])), Display=MetricDisplay,
     Subtitle=strcat(Profile, " | svc unassessed | ", iff(isnull(MetricAsOf), "no sample", strcat(format_datetime(MetricAsOf, "MM-dd HH:mm"), "Z"))),
     ShowDetails="no", Focus="Workload"
 | project Title, Subtitle, Display, Status, StampId, ResourceId, Focus, ShowDetails, OperationalStatus, MetricStatus, MetricReasons, ServiceHealth, HealthReason

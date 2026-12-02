@@ -297,6 +297,7 @@ Describe 'Offline native fleet Workbook' {
             $card.content.query | Should -Match 'AssessedRows\s*\| where Kind == "Workload"'
             $card.content.query | Should -Match 'join kind=leftouter MetricRollup on ResourceId'
             $card.content.query | Should -Match 'svc unassessed'
+            $card.content.query | Should -Match 'Title=strcat\(Stamp, " / "'
             $card.content.query | Should -Not -Match "ResourceId =~ '\{FocusResource\}'"
             foreach ($binding in @(@('ResourceId','FocusResource'),@('StampId','FocusStamp'),@('Focus','FocusKind'),@('ShowDetails','ShowDetails'))) {
                 @($card.content.exportedParameters | Where-Object { $_.fieldName -eq $binding[0] -and $_.parameterName -eq $binding[1] }).Count | Should -Be 1
