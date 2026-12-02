@@ -16,6 +16,14 @@ Describe 'Offline native fleet Workbook' {
             function Get-Panel($Book, $Name) {
                 @($Book.items | Where-Object name -eq $Name)[0]
             }
+            function Add-WorkbookHosts($Answer) {
+                foreach ($stamp in $Answer.stamps) {
+                    $prefix = $stamp.clusterResourceId -replace '/providers/Microsoft.AzureStackHCI/clusters/.*$', '/providers/Microsoft.HybridCompute/machines'
+                    $stamp.hosts = @(1..2 | ForEach-Object {
+                        @{resourceId="$prefix/node-$_";nodeName="node-$_";workspaceResourceIds=@($stamp.workspaceResourceIds[0])}
+                    })
+                }
+            }
         }
 
         It 'retains distinct stamp identities, same-named machines and separate workspace scopes across subscriptions' {
@@ -28,8 +36,8 @@ Describe 'Offline native fleet Workbook' {
                 ($member.WorkspaceId -split '/')[2] | Should -Be ($member.StampId -split '/')[2]
             }
             $book = New-FleetWorkbook $config
-            $book.items.Count | Should -Be 20
-            $queries = @($book.items | Where-Object { $_.type -eq 3 -and $_.content.queryType -eq 0 })
+            $book.items.Count | Should -Be 18
+            $queries = @($book.items | Where-Object { $_.type -eq 3 -and $_.content.queryType -eq 0 -and $_.name -notlike 'host-*' })
             foreach ($query in $queries) {
                 $query.content.query | Should -Not -Match '__[A-Z_]+__'
                 $query.content.query | Should -Match 'join kind=(leftouter|inner).*WorkspaceId, ResourceId'
@@ -175,6 +183,7 @@ Describe 'Offline native fleet Workbook' {
             (Get-Panel $book 'health-tiles').content.exportedParameters[0].parameterName | Should -Be FocusKind
             (Get-Panel $book 'stamp-tiles').content.exportedParameters[0].parameterName | Should -Be FocusStamp
             (Get-Panel $book 'status-details').content.exportedParameters[0].parameterName | Should -Be FocusResource
+            (Get-Panel $book 'host-overview').content.exportedParameters.parameterName | Should -Contain VersionStamp
             foreach ($name in @('resource-events','resource-coverage')) {
                 $query = (Get-Panel $book $name).content.query
                 $query | Should -Match "StampId =~ '\{FocusStamp\}'"
@@ -198,7 +207,7 @@ Describe 'Offline native fleet Workbook' {
                 ($rules.text -join ',') | Should -Be 'Good,Failed,Warning,Unknown'
             }
             (Get-Panel $book 'version-tiles').customWidth | Should -Be '50'
-            (Get-Panel $book 'stamp-storage-available').customWidth | Should -Be '50'
+            (Get-Panel $book 'host-overview').content.tileSettings.leftContent.columnMatch | Should -Be Value
             ($book | ConvertTo-Json -Depth 50) | Should -Not -Match '<style|font-family|background-color'
         }
 
@@ -250,13 +259,71 @@ Describe 'Offline native fleet Workbook' {
             $query | Should -Not -Match 'updateSummaries|SolutionVersion|__SUMMARY_IDS__'
             $query | Should -Not -Match 'properties.agentVersion|properties.osVersion|properties.reportedProperties.clusterVersion'
             $metrics = @($book.items | Where-Object type -eq 10)
-            $metrics.Count | Should -Be 5
-            foreach ($item in $metrics) {
-                $item.content.resourceType | Should -Be 'microsoft.azurestackhci/clusters'
-                $item.content.resourceParameter | Should -Be MetricStamps
-                $item.content.metrics[0].splitBy | Should -Contain ClusterNodeName
-                $item.content.metrics[0].metric | Should -Not -Match 'VM |Virtual Processor Guest'
+            $metrics.Count | Should -Be 0
+            (Get-Panel $book 'host-overview').content.query | Should -Match 'SDDC-Management/Operational'
+        }
+
+        It 'isolates explicit host identities, same-named nodes and destinations from workload membership and filters' {
+            $a = New-WorkbookAnswer
+            Add-WorkbookHosts $a
+            $config = Read-WorkbookMembership (Write-WorkbookAnswer $a)
+            $config.hosts.Count | Should -Be 4
+            $config.members.Count | Should -Be 3
+            @($config.hosts.NodeName | Sort-Object -Unique).Count | Should -Be 2
+            $book = New-FleetWorkbook $config
+            foreach ($name in @('host-overview','host-nodes','host-volumes')) {
+                $query = (Get-Panel $book $name).content.query
+                $query | Should -Not -Match '__[A-Z_]+__|\{Resources\}|\{FocusResource\}|\.Perf'
+                $query | Should -Match 'StampId in~ \(\{Stamps\}\)'
+                $query | Should -Match "StampId =~ '\{FocusStamp\}'"
+                $query | Should -Match 'join kind=inner Membership on WorkspaceId, ResourceId'
+                $query | Should -Match 'PayloadStampId == StampId'
+                foreach ($id in $config.hosts.ResourceId) { $query | Should -Match ([regex]::Escape($id)) }
+                foreach ($id in $config.members.ResourceId) { $query | Should -Not -Match ([regex]::Escape($id)) }
             }
+            $a.stamps[1].hosts[0].resourceId = $a.stamps[0].hosts[0].resourceId
+            { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*ambiguous host*'
+        }
+
+        It 'rejects ambiguous host names, role overlap and unselected or duplicate destination scopes' {
+            $a = New-WorkbookAnswer
+            Add-WorkbookHosts $a
+            $a.stamps[0].hosts[1].nodeName = 'NODE-1'
+            { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*ambiguous host*'
+            $a.stamps[0].hosts[1].nodeName = 'node-2'
+            $a.stamps[0].hosts[1].resourceId = $a.stamps[0].workloads[0].resourceId
+            { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*ambiguous host*'
+            $a = New-WorkbookAnswer
+            Add-WorkbookHosts $a
+            $a.stamps[0].hosts[0].workspaceResourceIds = @($a.stamps[1].workspaceResourceIds[0])
+            { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*outside*workspace scopes*'
+            $a.stamps[0].hosts[0].workspaceResourceIds = @($a.stamps[0].workspaceResourceIds[0], ($a.stamps[0].workspaceResourceIds[0] -replace 'logs-a$', 'LOGS-A'))
+            { Read-WorkbookMembership (Write-WorkbookAnswer $a) } | Should -Throw '*Duplicate host workspace*'
+        }
+
+        It 'gates host totals on complete fresh identities and retains one authoritative cluster snapshot instead of summing routes' {
+            $a = New-WorkbookAnswer
+            Add-WorkbookHosts $a
+            $query = (Get-Panel (New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer $a))) 'host-overview').content.query
+            $query | Should -Match 'arg_max\(TimeGenerated, EventData, RenderedDescription, WorkspaceId, ResourceId\) by StampId, EventID'
+            $query | Should -Match 'SnapshotNodes == ExpectedNodes'
+            $query | Should -Match 'DuplicateNodes == 0 and UnexpectedNodes == 0'
+            $query | Should -Match 'WeightedCpu / CpuWeight'
+            $query | Should -Match 'isnotnull\(LogicalProcessors\)'
+            $query | Should -Match 'floor\(LogicalProcessors, 1.0\) == LogicalProcessors'
+            $query | Should -Match 'CpuNodes == ExpectedNodes'
+            $query | Should -Match 'MemoryNodes == ExpectedNodes'
+            $query | Should -Match 'by StampId, VolumeId'
+            $query | Should -Match 'Occurrences == 1'
+            $query | Should -Match 'ValidVolumes == ReportedVolumes'
+            $query | Should -Match 'Unknown: future snapshot'
+            $query | Should -Match 'Unknown: stale snapshot'
+            $query | Should -Match 'MemoryUsedBytes <= MemoryTotalBytes'
+            $query | Should -Match 'UsedBytes <= TotalBytes'
+            $query | Should -Not -Match 'coalesce|fill|Healthy|EventID == 8496|ServiceHealth="Good"'
+            $query | Should -Not -Match ',\s*datatable\s*\('
+            $withoutHosts = New-FleetWorkbook (Read-WorkbookMembership (Write-WorkbookAnswer (New-WorkbookAnswer)))
+            (Get-Panel $withoutHosts 'host-overview').content.query | Should -Match '"EXAMPLE stamp A", 0'
         }
 
         It 'rejects duplicate or ambiguous identities case-insensitively and rejects injection/unknown fields' {

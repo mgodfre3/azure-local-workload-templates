@@ -14,6 +14,8 @@ function Read-WorkbookMembership {
     $inputPaths = @($path)
     $members = @()
     $performanceMembers = @()
+    $hosts = @()
+    $hostIds = @{}
     $stampIds = @{}
     $machineIds = @{}
     $workspaceIds = @{}
@@ -50,7 +52,7 @@ function Read-WorkbookMembership {
         foreach ($workload in $workloads) {
             $id = $workload.resourceId.ToLowerInvariant()
             if (($id -split '/')[2] -notmatch '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$') { throw 'Invalid subscription GUID in machine ARM identity.' }
-            if ($machineIds.ContainsKey($id)) { throw 'Duplicate or ambiguous machine membership across stamps.' }
+            if ($machineIds.ContainsKey($id) -or $hostIds.ContainsKey($id)) { throw 'Duplicate or ambiguous machine membership across stamps/host roles.' }
             $machineIds[$id] = $true
             $telemetryDestinations = @(if ($workload.ContainsKey('workspaceResourceIds')) {
                 $workload.workspaceResourceIds | ForEach-Object { $_.ToLowerInvariant() }
@@ -70,10 +72,26 @@ function Read-WorkbookMembership {
                 }
             }
         }
+        $nodeNames = @{}
+        foreach ($hostNode in $(if ($stamp.ContainsKey('hosts')) { $stamp.hosts } else { @() })) {
+            $id = $hostNode.resourceId.ToLowerInvariant()
+            $nodeName = $hostNode.nodeName.ToLowerInvariant()
+            if (($id -split '/')[2] -notmatch '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$') { throw 'Invalid subscription GUID in host ARM identity.' }
+            if ($hostIds.ContainsKey($id) -or $machineIds.ContainsKey($id) -or $nodeNames.ContainsKey($nodeName)) { throw 'Duplicate or ambiguous host identity/node name.' }
+            $hostIds[$id] = $true
+            $nodeNames[$nodeName] = $true
+            $destinations = @($hostNode.workspaceResourceIds | ForEach-Object { $_.ToLowerInvariant() })
+            if (@($destinations | Sort-Object -Unique).Count -ne $destinations.Count) { throw 'Duplicate host workspace destination.' }
+            foreach ($workspace in $destinations) {
+                if ($workspace -notin $workspaces) { throw 'Host destination is outside the selected stamp workspace scopes.' }
+                $hosts += [ordered]@{ StampId=$stampId; Stamp=$stamp.label; ResourceId=$id; NodeName=$nodeName; WorkspaceId=$workspace }
+            }
+        }
     }
     if ($workspaceIds.Count -gt 10) { throw 'Workbook supports at most ten distinct workspace query scopes; split larger fleets into separate workbooks.' }
     if ($machineIds.Count -gt 500 -or $members.Count -gt 1000 -or $performanceMembers.Count -gt 1000) { throw 'Workbook membership exceeds the 500-machine/1000-destination-row bound.' }
-    @{ answer = $answer; members = $members; performanceMembers = $performanceMembers; workspaces = @($workspaceIds.Keys | Sort-Object); inputPaths = $inputPaths }
+    if ($hosts.Count -gt 1000) { throw 'Host membership exceeds the 1000-destination-row bound.' }
+    @{ answer = $answer; members = $members; performanceMembers = $performanceMembers; hosts=$hosts; workspaces = @($workspaceIds.Keys | Sort-Object); inputPaths = $inputPaths }
 }
 
 function ConvertTo-KqlString([string]$Value) {
@@ -82,18 +100,14 @@ function ConvertTo-KqlString([string]$Value) {
 }
 
 function New-WorkbookMembershipQuery {
-    param([array]$Members)
+    param([array]$Members, [switch]$HostNodes)
+    $identityField = if ($HostNodes) { 'NodeName' } else { 'Profile' }
     $rows = foreach ($member in $Members) {
-        @('StampId', 'Stamp', 'ResourceId', 'Profile', 'WorkspaceId') | ForEach-Object { ConvertTo-KqlString $member[$_] }
+        @('StampId', 'Stamp', 'ResourceId', $identityField, 'WorkspaceId') | ForEach-Object { ConvertTo-KqlString $member[$_] }
     }
-    "let Membership = datatable(StampId:string, Stamp:string, ResourceId:string, Profile:string, WorkspaceId:string)[`n" +
-        ($rows -join ",`n") + @'
-
-]
-| where StampId in~ ({Stamps})
-| where ResourceId in~ ({Resources})
-;
-'@
+    $filter = if ($HostNodes) { "| where '{FocusStamp}' == '*' or StampId =~ '{FocusStamp}'" } else { '| where ResourceId in~ ({Resources})' }
+    "let Membership = datatable(StampId:string, Stamp:string, ResourceId:string, ${identityField}:string, WorkspaceId:string)[`n" +
+        ($rows -join ",`n") + "`n]`n| where StampId in~ ({Stamps})`n$filter`n;"
 }
 
 function New-WorkbookChoice {
@@ -166,24 +180,6 @@ function New-WorkbookResourceQuery {
 function Get-WorkbookRollup {
     # Unknown outranks warning; empty or unrecognized evidence must never produce green.
     'case(Failed > 0, "Failed", Unknown > 0 or Total == 0, "Unknown", Warning > 0, "Warning", Good == Total, "Good", "Unknown")'
-}
-
-function New-WorkbookPlatformMetric {
-    param([string]$Name, [string]$Title, [string]$Metric, [array]$Dimensions, [int]$Aggregation)
-    @{
-        type=10; name=$Name; customWidth='33'
-        content=@{
-            version='MetricsItem/2.0'; chartId=$Name; size=0; chartType=2
-            resourceType='microsoft.azurestackhci/clusters'; metricScope=0
-            resourceLimit=20
-            resourceParameter='MetricStamps'; resourceIds=@('{MetricStamps}')
-            timeContextFromParameter='TimeRange'
-            metrics=@(@{namespace='microsoft.azurestackhci/clusters';metric="microsoft.azurestackhci/clusters-$Metric"
-                aggregation=$Aggregation;splitBy=$Dimensions;columnName=$Title})
-            title=$Title; showOpenInMe=$true; showCreateAlertRule=$false
-            gridSettings=@{rowLimit=1000}
-        }
-    }
 }
 
 function New-FleetWorkbook {
@@ -303,6 +299,81 @@ function New-FleetWorkbook {
         Replace('__MEMBERSHIP__', (New-WorkbookMembershipQuery $Configuration.performanceMembers)).
         Replace('__PERF_SOURCES__', ('union ' + ($perfSources -join ",`n"))).
         Replace('__FRESHNESS__', [string]$freshness)
+    $hostStampRows = foreach ($stamp in $answer.stamps) {
+        $id = $stamp.clusterResourceId.ToLowerInvariant()
+        $count = @($Configuration.hosts | Where-Object { $_.StampId -eq $id } | ForEach-Object { $_.ResourceId } | Sort-Object -Unique).Count
+        "$(ConvertTo-KqlString $id), $(ConvertTo-KqlString $stamp.label), $count"
+    }
+    $hostStamps = "let HostStamps = datatable(StampId:string, Stamp:string, ExpectedNodes:long)[`n" +
+        ($hostStampRows -join ",`n") + "`n]`n| where StampId in~ ({Stamps})`n| where '{FocusStamp}' == '*' or StampId =~ '{FocusStamp}';"
+    $hostSources = foreach ($workspace in $workspaces) {
+        $literal = ConvertTo-KqlString $workspace
+        @'
+(union isfuzzy=true workspace(__WORKSPACE__).Event,
+    (datatable(TimeGenerated:datetime, _ResourceId:string, EventLog:string, EventID:int, EventData:string, RenderedDescription:string)[])
+| where TimeGenerated {TimeRange} and TimeGenerated >= ago(1d)
+| project WorkspaceId=__WORKSPACE__, ResourceId=tolower(_ResourceId), TimeGenerated, EventLog, EventID, EventData, RenderedDescription)
+'@.Replace('__WORKSPACE__', $literal)
+    }
+    $hostSnapshots = (Get-Content (Join-Path $script:Root 'workbooks\queries\host-snapshots.kql') -Raw).
+        Replace('__HOST_MEMBERSHIP__', (New-WorkbookMembershipQuery $Configuration.hosts -HostNodes)).
+        Replace('__HOST_STAMPS__', $hostStamps).
+        Replace('__HOST_EVENT_SOURCES__', ('union ' + ($hostSources -join ",`n"))).
+        Replace('__FRESHNESS__', [string]$freshness)
+    $hostOverviewResult = @'
+HostSummary
+| mv-expand Metric=dynamic(["CPU","Memory","Storage"]) to typeof(string)
+| extend Title=strcat(Stamp, " - ", Metric, " sample"),
+    Complete=case(Metric == "CPU", CpuComplete, Metric == "Memory", MemoryComplete, StorageComplete),
+    SampleTime=iff(Metric == "Storage", VolumeSnapshotTime, NodeSnapshotTime),
+    WorkspaceId=iff(Metric == "Storage", VolumeWorkspaceId, NodeWorkspaceId),
+    ReporterId=iff(Metric == "Storage", VolumeReporterId, NodeReporterId)
+| extend Value=case(not(Complete) or isnull(Complete), "Unknown",
+        Metric == "CPU", strcat(round(HostCpuPercent, 2), "%"),
+        Metric == "Memory", strcat(round(MemoryUsedGiB, 2), " / ", round(MemoryTotalGiB, 2), " GiB used"),
+        strcat(round(VolumeUsedTiB, 3), " / ", round(VolumeTotalTiB, 3), " TiB used")),
+    CoverageStatus=iff(Complete, "Observed", "Unknown"),
+    Coverage=case(Metric == "CPU", strcat(CpuNodes, " / ", ExpectedNodes, " nodes; logical-CPU weighted"),
+        Metric == "Memory", strcat(MemoryNodes, " / ", ExpectedNodes, " nodes; physical memory"),
+        strcat(ReportedVolumes, " reported logical volumes; not pool footprint"))
+| extend Subtitle=strcat(Coverage, "; snapshot ", SampleTime, "; data coverage, not health")
+| project Stamp, StampId, Metric, Title, Value, CoverageStatus, Subtitle, SampleTime, WorkspaceId, ReporterId,
+    ExpectedNodes, CpuNodes, MemoryNodes, ReportedVolumes, HostCpuPercent, MemoryUsedGiB, MemoryTotalGiB, VolumeUsedTiB, VolumeTotalTiB
+| order by Stamp asc, Metric asc
+'@
+    $hostOverview = Set-WorkbookTiles (New-WorkbookQuery 'host-overview' 'Stamp CPU / memory / logical storage - latest SDDC snapshots, not health' ($hostSnapshots.Replace('__RESULT__', $hostOverviewResult)) $workspaces[0]) 'StampId' 'FocusStamp'
+    $hostOverview.content.exportedParameters += @{fieldName='StampId';parameterName='VersionStamp';parameterType=2}
+    $hostOverview.content.tileSettings.leftContent = @{columnMatch='Value';formatter=1}
+    $hostOverview.content.tileSettings.Remove('secondaryContent')
+    $hostOverview.content.tileSettings.rightContent = @{
+        columnMatch='CoverageStatus';formatter=18;formatOptions=@{thresholdsOptions='icons';thresholdsGrid=@(
+            @{operator='==';thresholdValue='Observed';representation='success';text='Fresh data (not health)'},
+            @{operator='Default';thresholdValue=$null;representation='unknown';text='Unknown / incomplete data'}
+        )}
+    }
+    $hostNodesResult = @'
+NodeCoverage
+| project Stamp, StampId, ResourceId, NodeName, CpuPercent, LogicalProcessors,
+    MemoryUsedGiB=iff(MemoryValid, round(MemoryUsedBytes / 1073741824.0, 2), real(null)),
+    MemoryTotalGiB=iff(MemoryValid, round(MemoryTotalBytes / 1073741824.0, 2), real(null)),
+    MemoryAvailableGiB=iff(MemoryValid, round((MemoryTotalBytes - MemoryUsedBytes) / 1073741824.0, 2), real(null)),
+    MemoryUsedBytes, MemoryTotalBytes,
+    CpuCoverage, MemoryCoverage, ExpectedNodes, SnapshotNodes, NodeSnapshotTime, NodeSampleAge, NodeEventTime, NodeWorkspaceId, NodeReporterId
+| order by Stamp asc, NodeName asc
+'@
+    $hostVolumesResult = @'
+HostStamps
+| join kind=leftouter VolumeSnapshots on StampId
+| join kind=leftouter VolumeCoverage on StampId
+| project Stamp, StampId, VolumeId, VolumeName, FileSystem,
+    TotalGiB=iff(VolumeValid, round(TotalBytes / 1073741824.0, 3), real(null)),
+    UsedGiB=iff(VolumeValid, round(UsedBytes / 1073741824.0, 3), real(null)),
+    AvailableGiB=iff(VolumeValid, round((TotalBytes - UsedBytes) / 1073741824.0, 3), real(null)),
+    TotalBytes, UsedBytes,
+    StorageCoverage=iff(isempty(StorageCoverage), "Unknown: no valid volume snapshot", StorageCoverage),
+    VolumeSnapshotTime, VolumeSampleAge, VolumeEventTime, VolumeWorkspaceId, VolumeReporterId
+| order by Stamp asc, VolumeId asc
+'@
     $summary = @'
 Coverage
 | summarize Destinations=count(), FreshDestinations=countif(Fresh) by StampId, Stamp, ResourceId
@@ -341,12 +412,7 @@ Coverage
             type=2;isRequired=$true;isGlobal=$true;value=$answer.stamps[0].clusterResourceId.ToLowerInvariant()
             jsonData=(ConvertTo-Json -InputObject @($answer.stamps | ForEach-Object {
                 @{value=$_.clusterResourceId.ToLowerInvariant();label=$_.label}
-            }) -Depth 10 -Compress)},
-        @{id='MetricStamps';name='MetricStamps';label='Platform metric stamp scope (independent of workload/workspace filters)'
-            type=5;isRequired=$true;multiSelect=$true;value=@($answer.stamps.clusterResourceId)
-            typeSettings=@{additionalResourceOptions=@();showDefault=$false;componentIdOnly=$true
-                resourceTypeFilter=@{'microsoft.azurestackhci/clusters'=$true}}
-            jsonData=(ConvertTo-Json -InputObject $stampChoices -Depth 10 -Compress)}
+            }) -Depth 10 -Compress)}
     )
     $telemetryTileResult = @"
 Coverage
@@ -388,17 +454,15 @@ Heartbeat freshness: **$freshness minutes** at every expected destination. Missi
             (New-WorkbookResourceQuery 'platform-version' 'Reported stamp hardware capacity (inventory, not utilization)' $capacity $subscriptions),
             @{type=1;name='platform-metrics-contract';content=@{json=@'
 ### Stamp performance
-**Host/stamp, not guest Perf.** Requires existing AzureEdgeTelemetryAndDiagnostics and cluster metrics read access. Use the independent **Platform metric stamp scope** picker. Missing/stale series are unavailable, never zero or healthy.
+**Existing Azure Local Insights SDDC snapshots, not workload guest counters.** Requires explicit expected host identities/names and existing Event 3000/3002 destinations. Stamp selection, stamp-tile drilldown, selected workspaces and time window apply; workload-resource filters do not hide expected hosts. Latest selected snapshot within 24h; the Heartbeat freshness setting also bounds snapshot age. Missing/invalid/stale/future data stays Unknown.
 
-CPU = maximum % per bucket; memory/storage = average bytes. Split by resource/node (storage also LUN); no replicated-volume grand total. Inspect sample time.
+**CPU:** SDDC-reported node utilization, weighted by reported logical processors, only with every expected node present exactly once. **Memory:** physical bytes summed across every expected node, shown as GiB used/total. **Storage:** latest single cluster snapshot, each stable volume ID once, shown as TiB used/total; logical volumes, not physical pool capacity or replicated footprint. Duplicate/invalid volume entries invalidate the total. Source workspace, reporting node and timestamps are in the data views. These are latest samples, not time-window averages. Green here means fresh complete sample coverage, never healthy services; historical Health events do not prove current fault clearance.
 
 **Version tile:** direct read of the selected stamp's update summary, independent of ARG indexing and the time window. The displayed timestamp is the version's **last checked**, not query time. **Update readiness is not overall stamp or workload health**; check its health-check timestamp in the tile's data view before acting. Choose the version stamp explicitly or click a stamp tile. Version is the solution bundle, not guest OS/agent version.
 '@}},
-            (New-WorkbookPlatformMetric 'stamp-cpu' 'Stamp node CPU - maximum % (host + guest demand)' 'Saturation-Hyper-V Hypervisor Logical Processor\% Total Run Time' @('ClusterName','ClusterNodeName') 4),
-            (New-WorkbookPlatformMetric 'stamp-memory' 'Stamp node memory used - average bytes' 'Availability-Clusternode Memory Used' @('ClusterName','ClusterNodeName') 3),
-            (New-WorkbookPlatformMetric 'stamp-memory-available' 'Stamp node memory available - average bytes' 'Availability-Memory\Available Bytes' @('ClusterName','ClusterNodeName') 3),
-            (New-WorkbookPlatformMetric 'stamp-storage-total' 'Stamp volume capacity - average bytes by node / LUN' 'Availability-volume size total' @('ClusterName','LUN','ClusterNodeName') 3),
-            (New-WorkbookPlatformMetric 'stamp-storage-available' 'Stamp volume available - average bytes by node / LUN' 'Saturation-volume size available' @('ClusterName','LUN','ClusterNodeName') 3),
+            $hostOverview,
+            (New-WorkbookQuery 'host-nodes' 'Expected stamp nodes - observed CPU / physical memory, timestamps and coverage' ($hostSnapshots.Replace('__RESULT__', $hostNodesResult)) $workspaces[0]),
+            (New-WorkbookQuery 'host-volumes' 'Reported cluster logical volumes - one snapshot, no per-node duplicate totals' ($hostSnapshots.Replace('__RESULT__', $hostVolumesResult)) $workspaces[0]),
             @{type=1;name='guest-collection-contract';content=@{json=@'
 ### Workload guests
 **Existing collection:** AMA Heartbeat + Windows System/Application levels 1-3 or selected Linux Warning+ syslog. A quiet warning log is not agent failure. **Guest performance:** existing `Perf` CPU, available-memory and disk-free samples below can use independently declared performance destinations. Windows bytes are normalized to MiB; Linux `total` and Windows `_Total` CPU instances are supported. Missing samples do not prove collection is disabled. VM power/provisioning and Arc connectivity come from ARM/ARG, not Event logs.
@@ -414,7 +478,6 @@ Opt-in guest Perf is **off by default** and adds ingestion/retention/query cost.
     foreach ($item in $book.items) {
         $item.styleSettings = @{ margin='4px 0'; padding='4px'; showBorder=$false }
         if ($item.type -eq 1) { $item.styleSettings.margin='12px 0 4px' }
-        if ($item.name -like 'stamp-storage-*') { $item.customWidth='50' }
     }
     $book
 }
@@ -443,9 +506,10 @@ function Export-WorkloadWorkbook {
         workloadResourceIds = @($configuration.members.ResourceId | Sort-Object -Unique)
         workspaceResourceIds = $configuration.workspaces
         creates = @('One shared Microsoft.Insights/workbooks resource only')
-        coverage = 'Native status tiles + exact ARG membership/control-plane status + solution version + cluster platform Metrics + Heartbeat/Event/Syslog + optional observed guest Perf; recurring health unavailable'
+        hostResourceIds = @($configuration.hosts | ForEach-Object { $_.ResourceId } | Sort-Object -Unique)
+        coverage = 'Native status tiles + exact ARG membership/control-plane status + solution version + existing host SDDC CPU/memory/logical-volume snapshots + Heartbeat/Event/Syslog + observed guest Perf; recurring health unavailable'
         costs = 'No new agents, tables, ingestion, alerts or schedulers; existing Logs query/data-scan charges and retention costs may apply'
-        permissions = 'Deployment: scoped deployments/write and workbooks/write; viewers: workbooks/read, resource/ARG read for every declared stamp/machine/update summary, cluster metrics/read, query/read for every configured workspace. No grants are made.'
+        permissions = 'Deployment: scoped deployments/write and workbooks/write; viewers: workbooks/read, resource/ARG read for every declared stamp/machine/update summary, query/read for every configured workspace. No grants are made.'
     }
     $files = @{
         'workload-fleet.workbook.json' = $serialized

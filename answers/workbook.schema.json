@@ -39,6 +39,22 @@
             "type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": true,
             "items": { "type": "string", "minLength": 1 }
           },
+          "hosts": {
+            "type": "array", "minItems": 1, "maxItems": 16,
+            "description": "Optional explicit expected Azure Local nodes and existing SDDC Event destinations. Membership is operator-attested; exporting enables no collection.",
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["resourceId", "nodeName", "workspaceResourceIds"],
+              "properties": {
+                "resourceId": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.HybridCompute/machines/[A-Za-z0-9_.-]+$" },
+                "nodeName": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,252}$" },
+                "workspaceResourceIds": {
+                  "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true,
+                  "items": { "type": "string", "pattern": "^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft\\.OperationalInsights/workspaces/[A-Za-z0-9_.-]+$" }
+                }
+              }
+            }
+          },
           "workloads": {
             "type": "array", "minItems": 1, "maxItems": 100,
             "items": {
